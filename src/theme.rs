@@ -563,14 +563,16 @@ pub fn install_fonts(ctx: &egui::Context) {
     install_fonts_for(ctx, seen);
 }
 
-/// Call once per frame: loads the fallback font for any newly seen script.
-pub fn sync_fonts(ctx: &egui::Context) {
+/// Call once per frame (and at the start of every window's pass): loads the fallback font for any newly seen
+/// script. True when fonts were installed: egui applies them from the next pass on, so every window needs one.
+pub fn sync_fonts(ctx: &egui::Context) -> bool {
     let seen = SCRIPTS_SEEN.load(AtomicOrdering::Relaxed);
     if seen & !SCRIPTS_LOADED.load(AtomicOrdering::Relaxed) == 0 {
-        return;
+        return false;
     }
     SCRIPTS_LOADED.store(seen, AtomicOrdering::Relaxed);
     install_fonts_for(ctx, seen);
+    true
 }
 
 pub fn apply_style(ctx: &egui::Context, m: &Metrics, accent: Accent) {

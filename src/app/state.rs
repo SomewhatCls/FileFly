@@ -460,12 +460,15 @@ impl Explorer {
             ThemeChoice::Light => egui::ThemePreference::Light,
             ThemeChoice::Dark => egui::ThemePreference::Dark,
         });
+        // Background threads wake the HOST frame, by id: `request_repaint` alone means "the viewport being drawn
+        // right now", which from another thread depends on which window happens to be mid-pass. The host frame
+        // does the shared bookkeeping (messages, icons, watcher) and then repaints every window.
         let repaint = ui.clone();
         self.core.waker.set(move |d| {
             if d.is_zero() {
-                repaint.request_repaint();
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
             } else {
-                repaint.request_repaint_after(d);
+                repaint.request_repaint_after_for(d, egui::ViewportId::ROOT);
             }
         });
         self.ctx = ui.clone();

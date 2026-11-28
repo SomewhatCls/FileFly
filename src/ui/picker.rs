@@ -157,11 +157,11 @@ fn search_walk(
                     if tx.send(SearchMsg::Batch(std::mem::take(&mut batch))).is_err() {
                         return;
                     }
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
                 if found >= MAX_HITS {
                     let _ = tx.send(SearchMsg::Done);
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                     return;
                 }
             }
@@ -171,7 +171,7 @@ fn search_walk(
         let _ = tx.send(SearchMsg::Batch(batch));
     }
     let _ = tx.send(SearchMsg::Done);
-    ctx.request_repaint();
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
 impl FolderPicker {
@@ -286,7 +286,7 @@ impl FolderPicker {
         let (with_ico, show_hidden, fmt) = (self.wants_files(), self.show_hidden, self.fmt);
         std::thread::spawn(move || {
             let _ = tx.send(list_folders(&dir, show_hidden, fmt, with_ico));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 

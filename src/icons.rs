@@ -293,7 +293,7 @@ pub fn refresh_recycle_bin_state(ctx: &egui::Context) {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(full) = bin_is_full() {
             if BIN_IS_FULL.swap(full, Ordering::Relaxed) != full {
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT); // the host frame repaints every window
             }
         }
     });
@@ -586,7 +586,10 @@ impl IconCache {
                     if tx.send(Done { key: job.key, img }).is_err() {
                         return;
                     }
-                    ctx.request_repaint();
+                    // The host frame turns finished icons into textures (`icons_begin_frame`), then every
+                    // window repaints. By id: from a worker thread a bare `request_repaint` would reach
+                    // whichever window is mid-pass, and the icons would wait for the next host frame.
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 })
                 .expect("spawn icon worker");
         }
@@ -616,7 +619,7 @@ impl IconCache {
             });
             self.slots.insert(d.key, Slot { tex, last_used: self.frame });
         }
-        self.ctx.request_repaint(); // more results may be waiting
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT); // more results may be waiting
         self.evict();
     }
 

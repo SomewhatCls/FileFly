@@ -1,9 +1,17 @@
 //! Several windows over one core: swapping a window into `Explorer::win`, creating and closing windows,
 //! and the host frame that shows them all.
 //!
-//! The root OS window is hidden and only hosts egui: every real window is an immediate viewport of it, so
-//! closing any one of them (the first included) never ends the app. The last window to close runs the quit
-//! sequence (`Explorer::shutdown`).
+//! The root OS window is hidden and only hosts egui: every real window is a deferred viewport of it, so
+//! closing any one of them (the first included) never ends the app, and a window is painted only when it has
+//! an event or asked for a repaint itself (an immediate viewport would run, and paint, with every host frame).
+//! The last window to close runs the quit sequence (`Explorer::shutdown`).
+//!
+//! Which repaint request reaches whom (`Context::request_repaint` called while a window is being drawn only
+//! repaints that window):
+//!  * what changes the list of windows, queued cross-window work and settings that rebuild windows need a host
+//!    frame: `wake_host`;
+//!  * the host frame (woken by workers through the `Waker`) forwards to every window;
+//!  * a window that changes what other windows show asks for them itself (`repaint_other_windows`).
 
 use crate::prelude::*;
 use std::cell::Cell as StdCell;
@@ -184,8 +192,9 @@ impl Explorer {
         let w = Window::new(serial, tab, &self.core.settings, self.ctx.clone(), builder);
         self.windows.push(w);
         self.focus = serial;
-        // Its first frame loads the tab and registers its folder (`fresh`, see `window_frame`).
-        self.ctx.request_repaint();
+        // Its first frame loads the tab and registers its folder (`fresh`, see `window_frame`). The host frame
+        // declares the new window.
+        self.wake_host();
     }
 
     /// Removes window `serial`. Operations are not touched: they belong to the core. Runs the quit
@@ -200,9 +209,9 @@ impl Explorer {
         if self.focus == serial {
             self.focus = self.windows[0].serial;
         }
-        // The union of watched and scanned folders changed.
+        // The union of watched and scanned folders changed. The host frame stops declaring the closed window.
         self.start_indexing(false);
-        self.ctx.request_repaint();
+        self.wake_host();
     }
 
     /// The clean quit: vanish first, then save and stop everything, then end the process. The same sequence
@@ -224,7 +233,7 @@ impl Explorer {
         self.core.settings.session = self.session_snapshot();
         save_settings(&self.core.settings);
         self.refresh_pending = true;
-        self.ctx.request_repaint();
+        self.wake_host();
     }
 
     /// Work queued by windows that involves other windows (tab moves, merges).
@@ -310,8 +319,30 @@ impl Explorer {
         }
     }
 
-    /// One frame for every window. Called by the host app (`startup::Host`) with the root context.
-    pub(crate) fn host_frame(&mut self, ctx: &egui::Context) {
+    /// Wakes the host frame, which declares the windows. (`Context::request_repaint` would only repaint the window
+    /// being drawn when it is called from inside one.)
+    pub(crate) fn wake_host(&self) {
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// Repaints every window (the one being drawn included), each on its own.
+    fn repaint_all_windows(&self, ctx: &egui::Context) {
+        for w in &self.windows {
+            ctx.request_repaint_of(w.vid);
+        }
+    }
+
+    /// Repaints every window but `serial`.
+    fn repaint_other_windows(&self, ctx: &egui::Context, serial: u64) {
+        for w in self.windows.iter().filter(|w| w.serial != serial) {
+            ctx.request_repaint_of(w.vid);
+        }
+    }
+
+    /// One host frame: shared bookkeeping, then every window is declared. Called by the host app
+    /// (`startup::Host`) with the root context and the shared handle the windows' passes lock.
+    /// It runs when a worker woke the host (or `wake_host` asked), not for the input of a window.
+    pub(crate) fn host_frame(&mut self, ctx: &egui::Context, shared: &Arc<std::sync::Mutex<Explorer>>) {
         self.ctx = ctx.clone();
         self.run_pending();
         self.pump_core();
@@ -338,19 +369,38 @@ impl Explorer {
                 self.focus = w.serial;
             }
         }
-        let mut closing = Vec::new();
-        for i in 0..self.windows.len() {
-            let (vid, builder) = (self.windows[i].vid, self.windows[i].builder.clone());
-            let mut close = false;
-            show_viewport(ctx, vid, builder, |ui, _class| {
-                close = self.with_window(i, |ex| ex.window_frame(ui));
+        // Declares the windows (a window that is no longer declared is closed). Each one paints itself.
+        for w in &self.windows {
+            let (serial, vid, builder) = (w.serial, w.vid, w.builder.clone());
+            let shared = Arc::clone(shared);
+            ctx.show_viewport_deferred(vid, builder, move |ui, _class| {
+                let mut ex = shared.lock().unwrap_or_else(|e| e.into_inner());
+                ex.window_pass(serial, ui);
             });
-            if close {
-                closing.push(self.windows[i].serial);
-            }
         }
-        for serial in closing {
+        // This frame ran because a worker, a message or a setting woke the host: any window may be affected.
+        self.repaint_all_windows(ctx);
+    }
+
+    /// One pass of window `serial`, run by egui when that window (and no other) has something to do.
+    fn window_pass(&mut self, serial: u64, ui: &mut Ui) {
+        let Some(i) = self.window_index(serial) else { return }; // closed since it was declared
+        let ctx = ui.ctx().clone();
+        // Font fallbacks are global; they apply from the next pass on, in every window.
+        if sync_fonts(&ctx) {
+            self.repaint_all_windows(&ctx);
+        }
+        // The host frame used to decide this for all windows before drawing any (see `Explorer::focus`).
+        if ui.input(|inp| inp.focused) && self.focus != serial {
+            self.focus = serial;
+            self.repaint_other_windows(&ctx, serial); // the shared dialogs move to the focused window
+        }
+        let close = self.with_window(i, |ex| ex.window_frame(ui));
+        if close {
             self.close_window(serial);
+        }
+        if !self.pending.is_empty() {
+            self.wake_host(); // tab moves and merges run in the host frame
         }
     }
 

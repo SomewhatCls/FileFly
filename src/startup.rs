@@ -131,7 +131,7 @@ pub(crate) fn run() -> eframe::Result<()> {
         Box::new(move |cc| {
             let mut ex = explorer;
             ex.attach(cc);
-            Ok(Box::new(Host { ex, frames: 0 }))
+            Ok(Box::new(Host { ex: Arc::new(std::sync::Mutex::new(ex)), frames: 0 }))
         }),
     )
 }
@@ -159,13 +159,16 @@ fn host_options(icon: Arc<egui::IconData>) -> eframe::NativeOptions {
             vsync: false, // Used for testing vsync impact on frame delivery.
             ..Default::default()
         },
-            ..Default::default()
+        ..Default::default()
     }
 }
 
-/// The `eframe::App` of the hidden root window: it owns the whole `Explorer` and draws all windows each frame.
+/// The `eframe::App` of the hidden root window: it owns the whole `Explorer` and declares all windows each host
+/// frame. Every window is a deferred viewport that paints itself, only when it has something to show, through the
+/// shared `Explorer` (the lock is never contended: eframe runs the host frame and every window's pass one after the
+/// other on the event-loop thread).
 struct Host {
-    ex: Explorer,
+    ex: Arc<std::sync::Mutex<Explorer>>,
     /// Frames drawn so far: the root window is told to hide itself during the first few (eframe shows a new
     /// window after its first frame, whatever the builder said).
     frames: u8,
@@ -178,7 +181,7 @@ impl eframe::App for Host {
             self.frames += 1;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
         }
-        self.ex.host_frame(&ctx);
+        self.ex.lock().unwrap_or_else(|e| e.into_inner()).host_frame(&ctx, &self.ex);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -189,6 +192,6 @@ impl eframe::App for Host {
     /// shutting down): run the same clean-quit sequence, so operations and the journal are treated exactly
     /// like on a normal quit.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.ex.shutdown();
+        self.ex.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     }
 }
