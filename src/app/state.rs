@@ -465,11 +465,8 @@ impl Explorer {
         // does the shared bookkeeping (messages, icons, watcher) and then repaints every window.
         let repaint = ui.clone();
         self.core.waker.set(move |d| {
-            if d.is_zero() {
-                repaint.request_repaint_of(egui::ViewportId::ROOT);
-            } else {
-                repaint.request_repaint_after_for(d, egui::ViewportId::ROOT);
-            }
+            let d = d.max(Duration::from_millis(16)); // at most ~60 host frames a second, however many threads wake it
+            repaint.request_repaint_after_for(d, egui::ViewportId::ROOT);
         });
         self.ctx = ui.clone();
         for w in self.windows.iter_mut().chain(std::iter::once(&mut self.win)) {
@@ -489,7 +486,7 @@ impl Explorer {
         }
     }
 
-    /// (Re)builds what the "restart" settings switch on or off and the windows cannot patch live: the blurred
+    /// Rebuilds what certain settings switch on or off and the windows cannot patch live: the blurred
     /// drag backdrop (it changes the render pipeline). Runs at start and whenever that setting changed. Nothing
     /// here touches operations, the indexer or any OS window.
     pub(crate) fn apply_render_settings(&mut self) {
