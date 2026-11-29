@@ -211,7 +211,6 @@ impl Explorer {
         }
         self.windows.remove(i);
         self.sync_window_ids();
-        trim_memory_soon();
         if self.focus == serial {
             self.focus = self.windows[0].serial;
         }

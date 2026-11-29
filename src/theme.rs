@@ -183,27 +183,6 @@ pub fn terminate_now() -> ! {
     std::process::exit(0)
 }
 
-/// Hands the process's resident pages back to the OS shortly after a window was closed. The GPU driver keeps
-/// the memory of a destroyed window's surface mapped (about 30 MB each) until Windows trims it on its own, so
-/// without this the working set stays at its peak. Pages that are still needed simply fault back in.
-#[cfg(windows)]
-pub fn trim_memory_soon() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn K32EmptyWorkingSet(h: isize) -> i32;
-    }
-    // Waits until eframe has actually destroyed the window (it does so in the frame after).
-    let _ = std::thread::Builder::new().name("trim".into()).spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        unsafe {
-            K32EmptyWorkingSet(GetCurrentProcess());
-        }
-    });
-}
-#[cfg(not(windows))]
-pub fn trim_memory_soon() {}
-
 // ----------------------------------------------------------------------------------------------
 // Mica
 
