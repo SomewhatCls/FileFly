@@ -968,18 +968,6 @@ pub(crate) fn table_ui(
                         }
                     }
                     ui.separator();
-                    if menu_item(
-                        ui,
-                        m,
-                        pal,
-                        Some("folder"),
-                        "Open containing folder",
-                        None,
-                        true,
-                    ) {
-                        actions.push(Action::OpenContaining(p.clone()));
-                        
-                    }
                     if lnk_resolver::is_lnk(p)
                         && menu_item(ui, m, pal, Some("folder"), "Open shortcut location", None, true)
                     {
