@@ -154,12 +154,15 @@ pub(crate) fn tool_window(
             scroll.content_size.y
         });
         // Fit the window to its content.
-        let need = (panel.inner + bar_h + m.pad * 3.0).min(spec.max_height);
+        let chrome = (bar_h + m.pad) as i8 as f32 + pad as f32;
+        let need = (panel.inner + chrome).min(spec.max_height);
         let last = ui.ctx().data(|d| d.get_temp::<f32>(height_key)).unwrap_or(0.0);
         // A minimized window ignores resize commands, so wait: remembering the height as applied
         // now would mean it is never sent once the window is restored.
         let minimized = ui.ctx().input(|i| i.viewport().minimized).unwrap_or(false);
-        if !minimized && (need - last).abs() > 1.0 {
+        let actual = ui.ctx().input(|i| i.viewport().inner_rect).map(|r| r.size());
+        let drifted = actual.is_some_and(|s| (s.y - need).abs() > 1.5 || (s.x - win_w).abs() > 1.5);
+        if !minimized && ((need - last).abs() > 1.0 || drifted) {
             ui.ctx().data_mut(|d| d.insert_temp(height_key, need));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(win_w, need)));
         }
