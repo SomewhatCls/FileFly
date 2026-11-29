@@ -10,10 +10,14 @@
 //! repaints that window):
 //!  * what changes the list of windows, queued cross-window work and settings that rebuild windows need a host
 //!    frame: `wake_host`;
-//!  * the host frame (woken by workers through the `Waker`) forwards to every window;
+//!  * background threads wake every window directly (`wake_windows`), and each window pass applies what they
+//!    reported (`pump_core`), so nothing waits for the hidden root's host frame;
 //!  * a window that changes what other windows show asks for them itself (`repaint_other_windows`).
 
 use crate::prelude::*;
+
+/// The viewports of all windows, for wake-ups from background threads (see `Explorer::wake_windows`).
+static WINDOW_IDS: std::sync::Mutex<Vec<egui::ViewportId>> = std::sync::Mutex::new(Vec::new());
 use std::cell::Cell as StdCell;
 
 thread_local! {
@@ -191,6 +195,7 @@ impl Explorer {
         let builder = window_builder(&self.core.settings, at.map(|(x, y)| [x, y]), icon, false, serial);
         let w = Window::new(serial, tab, &self.core.settings, self.ctx.clone(), builder);
         self.windows.push(w);
+        self.sync_window_ids();
         self.focus = serial;
         // Its first frame loads the tab and registers its folder (`fresh`, see `window_frame`). The host frame
         // declares the new window.
@@ -205,6 +210,7 @@ impl Explorer {
             self.quit();
         }
         self.windows.remove(i);
+        self.sync_window_ids();
         trim_memory_soon();
         if self.focus == serial {
             self.focus = self.windows[0].serial;
@@ -325,6 +331,25 @@ impl Explorer {
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
+    /// Repaints every window, from any thread, after `delay`. This is how background results reach the screen:
+    /// each window pass applies them first (`window_pass`), so they never wait for the host frame, which the
+    /// hidden root window gets only a few times a second. Before the first host frame there is no list of
+    /// windows yet; the host is woken instead.
+    pub(crate) fn wake_windows(ctx: &egui::Context, delay: Duration) {
+        let ids = WINDOW_IDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if ids.is_empty() {
+            ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+        }
+        for id in ids {
+            ctx.request_repaint_after_for(delay, id);
+        }
+    }
+
+    /// Publishes the current windows for `wake_windows`.
+    fn sync_window_ids(&self) {
+        *WINDOW_IDS.lock().unwrap_or_else(|e| e.into_inner()) = self.windows.iter().map(|w| w.vid).collect();
+    }
+
     /// Repaints every window (the one being drawn included), each on its own.
     fn repaint_all_windows(&self, ctx: &egui::Context) {
         for w in &self.windows {
@@ -369,6 +394,7 @@ impl Explorer {
                 self.focus = w.serial;
             }
         }
+        self.sync_window_ids();
         // Declares the windows (a window that is no longer declared is closed). Each one paints itself.
         for w in &self.windows {
             let (serial, vid, builder) = (w.serial, w.vid, w.builder.clone());
@@ -384,8 +410,13 @@ impl Explorer {
 
     /// One pass of window `serial`, run by egui when that window (and no other) has something to do.
     fn window_pass(&mut self, serial: u64, ui: &mut Ui) {
+        // What background threads reported (folder listings, sizes, file changes) and the icons they loaded are
+        // applied here, by whichever window runs first. Waiting for the host frame would delay them: the hidden
+        // root window is repainted only a few times a second.
+        self.pump_core();
         let Some(i) = self.window_index(serial) else { return }; // closed since it was declared
         let ctx = ui.ctx().clone();
+        icons_pump(&ctx);
         // Font fallbacks are global; they apply from the next pass on, in every window.
         if sync_fonts(&ctx) {
             self.repaint_all_windows(&ctx);

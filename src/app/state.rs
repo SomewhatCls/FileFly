@@ -460,13 +460,21 @@ impl Explorer {
             ThemeChoice::Light => egui::ThemePreference::Light,
             ThemeChoice::Dark => egui::ThemePreference::Dark,
         });
-        // Background threads wake the HOST frame, by id: `request_repaint` alone means "the viewport being drawn
-        // right now", which from another thread depends on which window happens to be mid-pass. The host frame
-        // does the shared bookkeeping (messages, icons, watcher) and then repaints every window.
+        // Background threads wake every window by id (`request_repaint` alone means "the viewport being drawn right
+        // now", which from another thread depends on which window happens to be mid-pass). Each window pass applies
+        // what they reported. A burst of wake-ups (a scan reports progress many times a second) becomes about 60
+        // frames a second; the first wake-up after a quiet moment is not delayed.
         let repaint = ui.clone();
+        let epoch = Instant::now();
+        let last = Arc::new(AtomicU64::new(0)); // milliseconds since `epoch` of the last wake-up
         self.core.waker.set(move |d| {
-            let d = d.max(Duration::from_millis(16)); // at most ~60 host frames a second, however many threads wake it
-            repaint.request_repaint_after_for(d, egui::ViewportId::ROOT);
+            let d = if d.is_zero() {
+                let now = epoch.elapsed().as_millis() as u64;
+                if now.saturating_sub(last.swap(now, AO::Relaxed)) >= 16 { Duration::ZERO } else { Duration::from_millis(16) }
+            } else {
+                d
+            };
+            Explorer::wake_windows(&repaint, d);
         });
         self.ctx = ui.clone();
         for w in self.windows.iter_mut().chain(std::iter::once(&mut self.win)) {

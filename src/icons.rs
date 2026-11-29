@@ -293,7 +293,7 @@ pub fn refresh_recycle_bin_state(ctx: &egui::Context) {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(full) = bin_is_full() {
             if BIN_IS_FULL.swap(full, Ordering::Relaxed) != full {
-                ctx.request_repaint_of(egui::ViewportId::ROOT); // the host frame repaints every window
+                crate::app::Explorer::wake_windows(&ctx, std::time::Duration::ZERO);
             }
         }
     });
@@ -586,10 +586,9 @@ impl IconCache {
                     if tx.send(Done { key: job.key, img }).is_err() {
                         return;
                     }
-                    // The host frame turns finished icons into textures (`icons_begin_frame`), then every
-                    // window repaints. By id: from a worker thread a bare `request_repaint` would reach
-                    // whichever window is mid-pass, and the icons would wait for the next host frame.
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    // Every window repaints and turns finished icons into textures (`icons_pump`). By id: from a
+                    // worker thread a bare `request_repaint` would reach whichever window is mid-pass.
+                    crate::app::Explorer::wake_windows(&ctx, std::time::Duration::ZERO);
                 })
                 .expect("spawn icon worker");
         }
@@ -610,7 +609,12 @@ impl IconCache {
             }
         }
 
-        // Turn finished icons into textures, a few per frame.
+        self.pump();
+    }
+
+    /// Turns finished icons into textures, a few at a time. Cheap when nothing is waiting: every window pass
+    /// calls it (see `icons_pump`), so an icon shows as soon as its worker is done.
+    pub fn pump(&mut self) {
         for _ in 0..UPLOADS_PER_FRAME {
             let Ok(d) = self.rx.try_recv() else { return self.evict() };
             self.pending.remove(&d.key);
@@ -619,7 +623,7 @@ impl IconCache {
             });
             self.slots.insert(d.key, Slot { tex, last_used: self.frame });
         }
-        self.ctx.request_repaint_of(egui::ViewportId::ROOT); // more results may be waiting
+        crate::app::Explorer::wake_windows(&self.ctx, std::time::Duration::ZERO); // more results may be waiting
         self.evict();
     }
 
@@ -687,6 +691,12 @@ pub fn icons_begin_frame(ctx: &egui::Context) {
         refresh_recycle_bin_state(ctx);
     }
     ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).begin_frame());
+}
+
+/// Turns finished icons into textures. Called by every window pass; `icons_begin_frame` (once per host frame)
+/// also drops jobs that have not started and ages the cache.
+pub fn icons_pump(ctx: &egui::Context) {
+    ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).pump());
 }
 
 /// Draws the platform icon of `path` (cached under `key`); until it is ready, or if the platform has
