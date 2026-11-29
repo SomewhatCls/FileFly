@@ -855,6 +855,9 @@ pub(crate) fn table_ui(
                         actions.push(Action::Open(p.clone()));
                         
                     }
+                    if menu_item(ui, m, pal, Some("app"), "Open with…", None, true) {
+                        actions.push(Action::OpenWith(p.clone()));
+                    }
                     // Elevated variants: programs run as administrator, folders open in a new elevated window.
                     let runnable = !e.is_dir
                         && e.path

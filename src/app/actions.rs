@@ -162,6 +162,11 @@ impl Explorer {
                     self.open_path(&p);
                 }
             }
+            Action::OpenWith(p) => {
+                if let Err(e) = open_with_app(&p) {
+                    self.win.tabs[ti].error(format!("Could not show the Open with dialog: {e}"));
+                }
+            }
             Action::Compress(p) => self.compress(ti, p),
             Action::Extract(p) => self.extract(ti, p),
             Action::ExtractTo(p) => self.open_extract_to(ti, p),

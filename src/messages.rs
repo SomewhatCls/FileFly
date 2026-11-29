@@ -100,6 +100,7 @@ pub(crate) enum Action {
     /// Text typed while the file list has the focus: selects the first matching name.
     TypeAhead(String),
     Open(PathBuf),
+    OpenWith(PathBuf),
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
     CopyPath(Vec<PathBuf>),

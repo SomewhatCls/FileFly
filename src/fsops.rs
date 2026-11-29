@@ -967,6 +967,28 @@ pub fn open_terminal(dir: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "not supported here"))
 }
 
+/// Shows the Windows "How do you want to open this?" dialog for `path`.
+#[cfg(windows)]
+pub(crate) fn open_with_app(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(dunce::simplified(path)) // strip a \\?\ prefix, which the dialog doesn't like
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_with_dialog(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_with_dialog(_path: &Path) {}
+
 pub fn find_peazip() -> Option<PathBuf> {
     #[cfg(windows)]
     {
