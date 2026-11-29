@@ -259,17 +259,16 @@ impl Explorer {
                                 pal.text_secondary,
                             );*/
                             let center = pos2(rect.left() + m.pad + m.small_icon / 2.0, rect.center().y);
-                            match Path::new(full_path) {
-                                p => draw_path_icon(
-                                    ui,
-                                    center,
-                                    m.small_icon,
-                                    &make_icon_key(true, None, p),
-                                    p,
-                                    tab_icon,
-                                    Color32::WHITE,
-                                ),
-                            }
+                            let p = Path::new(full_path);
+                            draw_path_icon(
+                                ui,
+                                center,
+                                m.small_icon,
+                                &make_icon_key(true, None, p),
+                                p,
+                                tab_icon,
+                                Color32::WHITE,
+                            );
                             let right_edge = if show_close {
                                 close_rect.left() - m.pad * 0.3
                             } else {

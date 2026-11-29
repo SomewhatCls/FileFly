@@ -142,7 +142,23 @@ fn props_content(
         } else {
             icon_for_extension(&p.name.rsplit('.').next().unwrap_or("").to_lowercase())
         };
-        draw_icon(ui, r.center(), icon_size, icon, Color32::WHITE);
+
+        // Extract the file extension if the entry isn't a directory.
+        let ext = (!meta
+            .is_dir)
+            .then_some(p.name.split_once('.').map(|x| x.1).filter(|s| !s.is_empty()))
+            .flatten();
+
+        draw_path_icon(
+                ui,
+                r.center(),
+                icon_size,
+                &make_icon_key(meta.is_dir, ext, &p.path),
+                &p.path,
+                icon,
+                pal.text,
+        );
+
         ui.vertical(|ui| {
             ui.add(egui::Label::new(RichText::new(&p.name).size(m.font * 1.4)).selectable(true).wrap());
             let summary = if !meta.exists {
