@@ -369,7 +369,7 @@ impl Explorer {
                     }
                 }
                 if ex.win.list_debounce.pending() || ex.win.size_debounce.pending() {
-                    ex.win.ui.request_repaint_after(Duration::from_millis(250));
+                    crate::app::windows::repaint_window(&ex.win.ui, ex.win.vid, Duration::from_millis(250));
                 }
             });
         }

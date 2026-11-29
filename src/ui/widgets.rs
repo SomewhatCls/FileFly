@@ -684,8 +684,9 @@ pub(crate) fn paint_spinner(ui: &Ui, center: egui::Pos2, diameter: f32, color: C
     const TICKS: usize = 8;
     const STEP_MS: u64 = 100;
 
+    let animate = window_is_live(ui.ctx(), ui.ctx().viewport_id());
     let now_ms = (ui.input(|i| i.time) * 1000.0) as u64;
-    let head = (now_ms / STEP_MS) as usize % TICKS;
+    let head = if animate { (now_ms / STEP_MS) as usize % TICKS } else { 0 };
     let (r_in, r_out) = (diameter * 0.25, diameter * 0.5);
     let width = (diameter * 0.12).max(1.0);
 
@@ -700,5 +701,19 @@ pub(crate) fn paint_spinner(ui: &Ui, center: egui::Pos2, diameter: f32, color: C
         );
     }
     // Wake up exactly when the next step is due, not every frame.
-    ui.ctx().request_repaint_after(Duration::from_millis(STEP_MS - now_ms % STEP_MS));
+    if animate {
+        ui.ctx().request_repaint_after(Duration::from_millis(STEP_MS - now_ms % STEP_MS));
+    }
+}
+
+/// A window is "live" if it is focused or was the last focused one. Only live windows get
+/// spinner animation and prompt repaints; the others are held to a slow rate until they regain focus.
+pub(crate) fn window_is_live(ctx: &egui::Context, vid: egui::ViewportId) -> bool {
+    let key = egui::Id::unique("last_active_viewport");
+    if ctx.input_for(vid, |i| i.focused) {
+        ctx.data_mut(|d| d.insert_temp(key, vid));
+        return true;
+    }
+    // Nobody recorded yet (startup): treat as live rather than freeze everything.
+    ctx.data(|d| d.get_temp::<egui::ViewportId>(key)).map_or(true, |last| last == vid)
 }

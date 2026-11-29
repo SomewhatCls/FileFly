@@ -10,7 +10,7 @@ use super::{
 };
 use crate::waker::Waker;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -18,7 +18,7 @@ use std::{
         mpsc::Sender,
         Arc, Mutex,
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Files of the earlier index formats; removed at startup (including the oversized redb file).
@@ -225,9 +225,11 @@ impl Indexer {
             let now = now_secs();
             // False = the UI is gone.
             let send = |msg: IndexMsg| {
+                // A running total needs to reach the screen only a few times a second; a final size at once.
+                let delay = if matches!(msg, IndexMsg::Partial(..)) { partial_gap(&focused) } else { Duration::ZERO };
                 let alive = tx.send(msg).is_ok();
                 if alive {
-                    waker.wake();
+                    waker.wake_after(delay); // ZERO = wake()
                 }
                 alive
             };
@@ -268,8 +270,18 @@ impl Indexer {
                     return;
                 }
             }
-            // live running totals for the rows while the walk is still going
+            // live running totals for the rows while the walk is still going: at most one per path per gap
+            // (they only grow, and `done` follows with the final value)
+            let last_sent: Mutex<HashMap<PathBuf, Instant>> = Mutex::new(HashMap::new());
             let progress = |p: &Path, n: u64| {
+                let now = Instant::now();
+                {
+                    let mut g = last_sent.lk();
+                    if g.get(p).is_some_and(|t| now.duration_since(*t) < partial_gap(&focused)) {
+                        return;
+                    }
+                    g.insert(p.to_path_buf(), now);
+                }
                 send(IndexMsg::Partial(p.to_path_buf(), n));
             };
             let done = |p: &Path, n: u64| {
@@ -312,6 +324,11 @@ impl Indexer {
             std::thread::spawn(move || store.sync());
         }
     }
+}
+
+/// How often a running total may reach the UI: normally 10x per second, 1x while the app has no focus.
+fn partial_gap(focused: &AtomicBool) -> Duration {
+    if focused.load(Ordering::Relaxed) { Duration::from_millis(100) } else { Duration::from_secs(1) }
 }
 
 impl Drop for Indexer {

@@ -340,7 +340,7 @@ impl Explorer {
             ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
         }
         for id in ids {
-            ctx.request_repaint_after_for(delay, id);
+            repaint_window(ctx, id, delay);
         }
     }
 
@@ -352,7 +352,7 @@ impl Explorer {
     /// Repaints every window (the one being drawn included), each on its own.
     fn repaint_all_windows(&self, ctx: &egui::Context) {
         for w in &self.windows {
-            ctx.request_repaint_of(w.vid);
+            repaint_window(ctx, w.vid, Duration::ZERO);
         }
     }
 
@@ -689,4 +689,12 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, { DRAWING.with(|d| d.set(1)); let x = win_id("saved_session"); DRAWING.with(|d| d.set(0)); x });
     }
+}
+
+/// Repaints window `vid` after `d`. A window that is neither focused nor the last focused one is held to
+/// one frame a second: `pump_core` still applies every result to its tabs, so it shows current values
+/// whenever it is redrawn (and at once on regaining focus, which egui repaints for by itself).
+pub(crate) fn repaint_window(ctx: &egui::Context, vid: egui::ViewportId, d: Duration) {
+    let d = if window_is_live(ctx, vid) { d } else { d.max(Duration::from_secs(1)) };
+    ctx.request_repaint_after_for(d, vid);
 }
