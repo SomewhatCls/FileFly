@@ -36,7 +36,7 @@ fn paint_row_bg(
 }
 
 /// Folder icon (the platform's own when `path` is known, otherwise the built-in `icon`).
-fn draw_nav_icon(ui: &mut Ui, c: egui::Pos2, size: f32, icon: &str, path: Option<&Path>) {
+fn draw_nav_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, icon: &str, path: Option<&Path>) {
     match path {
         Some(p) => draw_path_icon(
             ui,
@@ -47,15 +47,15 @@ fn draw_nav_icon(ui: &mut Ui, c: egui::Pos2, size: f32, icon: &str, path: Option
             icon,
             Color32::WHITE,
         ),
-        None => draw_icon(ui, c, size, icon, Color32::WHITE),
+        None => draw_icon(ui, c, size, icon, pal.text),
     }
 }
 
 /// Drive icon. An unreachable network share gets the built-in icon: asking the shell for its
 /// icon can block on the network.
-fn draw_drive_icon(ui: &mut Ui, c: egui::Pos2, size: f32, d: &DriveInfo) {
+fn draw_drive_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, d: &DriveInfo) {
     if d.total == 0 && d.kind == DriveKind::Network {
-        draw_icon(ui, c, size, "drive", Color32::WHITE);
+        draw_icon(ui, c, size, "drive", pal.text);
     } else {
         draw_path_icon(
             ui,
@@ -307,7 +307,7 @@ pub(crate) fn nav_item_expanded(
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), m.nav_h), Sense::click());
     let inner = rect.shrink2(vec2(0.0, 1.0));
     paint_row_bg(ui, m, pal, inner, &resp, selected.then_some(pal.control), m.font * 1.1);
-    draw_nav_icon(ui, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
+    draw_nav_icon(ui, pal, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
     let tr = Rect::from_min_max(
         pos2(inner.left() + m.pad * 2.3 + m.icon, inner.top()),
         pos2(inner.right() - m.pad, inner.bottom()),
@@ -329,7 +329,7 @@ pub(crate) fn nav_item_collapsed(
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), m.nav_h), Sense::click());
     let inner = rect.shrink2(vec2(0.0, 1.0));
     paint_row_bg(ui, m, pal, inner, &resp, selected.then_some(pal.control), m.font * 1.1);
-    draw_nav_icon(ui, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
+    draw_nav_icon(ui, pal, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
     resp.on_hover_text(label)
 }
 
@@ -375,7 +375,7 @@ pub(crate) fn drive_card(
     let x0 = inner.left() + m.pad * 1.5;
     let x1 = inner.right() - m.pad * 1.5;
     let y1 = inner.top() + h * 0.24;
-    draw_drive_icon(ui, pos2(x0 + m.icon / 2.0, y1), m.icon, d);
+    draw_drive_icon(ui, pal, pos2(x0 + m.icon / 2.0, y1), m.icon, d);
     paint_text(
         ui,
         Rect::from_min_max(
@@ -490,7 +490,7 @@ pub(crate) fn drive_collapsed(
             );
             ui.painter().galley(pos, galley, pal.text);
         }
-        None => draw_drive_icon(ui, c, radius * 1.1, d),
+        None => draw_drive_icon(ui, pal, c, radius * 1.1, d),
     }
     resp.on_hover_text(format!("{}\n{}", drive_title(d), drive_info(d)))
 }
@@ -502,17 +502,17 @@ pub(crate) fn drive_collapsed(
 impl Explorer {
     pub(crate) fn ui_sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.start_trash_index();
-        let (m, pal) = (self.m, self.pal);
-        let collapsed = self.sidebar_collapsed;
+        let (m, pal) = (self.win.m, self.win.pal);
+        let collapsed = self.win.sidebar_collapsed;
         let mut toggle_collapse = false;
-        let cur = self.tabs[self.active].dir.clone();
-        let special_active = self.tabs[self.active].special();
-        let trash_active = self.tabs[self.active].trash.is_some();
-        let (quick, drives) = (&self.quick, &self.drives);
+        let cur = self.win.tabs[self.win.active].dir.clone();
+        let special_active = self.win.tabs[self.win.active].special();
+        let trash_active = self.win.tabs[self.win.active].trash.is_some();
+        let (quick, drives) = (&self.core.quick, &self.core.drives);
         // Folder context menus (file list) need to know what is pinned.
         ui.data_mut(|d| {
             d.insert_temp(
-                Id::unique("pinned_paths"),
+                win_id("pinned_paths"),
                 Arc::new(quick.iter().map(|q| q.path.clone()).collect::<HashSet<PathBuf>>()),
             )
         });
@@ -532,7 +532,7 @@ impl Explorer {
             } else {
                 // Only used the first time the panel is shown; egui remembers the dragged width
                 // after that. The size range below keeps a stale saved value in bounds.
-                self.sidebar_width
+                self.win.sidebar_width
                     .unwrap_or(m.accessibility_scale * 200.0)
             })
             .size_range(if collapsed {
@@ -546,7 +546,7 @@ impl Explorer {
                     CornerRadius {
                         nw: 0,
                         ne: 0,
-                        sw: if get_desktop().contains("GNOME") && !Self::is_maximized(ui.ctx()) && self.settings.custom_frame {15}else{0},
+                        sw: if get_desktop().contains("GNOME") && !Self::is_maximized(ui.ctx()) && self.core.settings.custom_frame {15}else{0},
                         se: 0,
                     },
                 ),
@@ -699,14 +699,14 @@ impl Explorer {
             });
         // Reset the style's drag radius for other widgets.
         ui.style_mut().interaction.resize_grab_radius_side = old_grab_radius;
-        self.sidebar_rect = Some(panel.response.rect);
+        self.win.sidebar_rect = Some(panel.response.rect);
         // Track the expanded width for the session (the collapsed width is fixed, not saved).
         // Whole points, so sub-pixel jitter doesn't count as a change.
         if !collapsed {
-            self.sidebar_width = Some(panel.response.rect.width().round());
+            self.win.sidebar_width = Some(panel.response.rect.width().round());
         }
         if toggle_collapse {
-            self.sidebar_collapsed = !self.sidebar_collapsed;
+            self.win.sidebar_collapsed = !self.win.sidebar_collapsed;
         }
     }
 }

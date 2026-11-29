@@ -14,6 +14,7 @@ const THREADS: usize = 4;
 const MAX_SLOTS: usize = 1024;
 const UPLOADS_PER_FRAME: usize = 32;
 const KEEP_FRAMES: u64 = 120;
+const MAX_RETRIES: u8 = 3;
 
 /// Extensions whose icon depends on the individual file, not just the type.
 #[cfg(windows)]
@@ -94,19 +95,6 @@ fn is_special_dir(path: &Path) -> bool {
     }
 }
 
-/// Creates a temp folder to use as icon source for generic folders,
-/// instead of relying on a race condition where the first given
-/// folder's icon is used.
-fn generic_dir_probe() -> Option<&'static Path> {
-    static P: OnceLock<Option<PathBuf>> = OnceLock::new();
-    P.get_or_init(|| {
-        let p = std::env::temp_dir().join("filefly-generic-folder");
-        std::fs::create_dir_all(&p).ok()?;
-        Some(p)
-    })
-        .as_deref()
-}
-
 /// Cache key for a platform icon: one per extension, one per path for per-file icons like .exe on
 /// Windows, and one per path for special folders (Documents, drives, pinned folders).
 pub fn make_icon_key(is_dir: bool, ext: Option<&str>, path: &Path) -> String {
@@ -129,6 +117,7 @@ enum Source {
     Path(PathBuf),
     /// The system Recycle Bin / trash can, empty or full.
     RecycleBin { full: bool },
+    GenericFolder,
 }
 
 struct Job {
@@ -156,6 +145,8 @@ struct Queue {
 struct Slot {
     tex: Option<egui::TextureHandle>, // None = platform has no icon, use built-in
     last_used: u64,
+    failed: u8,
+    retry_at: u64,
 }
 
 pub struct IconCache {
@@ -260,7 +251,13 @@ fn load_icon(path: &Path) -> Option<egui::ColorImage> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let icon = get_file_icon(path, ICON_SIZE).ok()?;
+        let icon = match get_file_icon(path, ICON_SIZE) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("icon load failed for {}: {e:?}", path.display());
+                return None;
+            }
+        };
         if icon.width == 0 || icon.height == 0 {
             return None;
         }
@@ -293,7 +290,7 @@ pub fn refresh_recycle_bin_state(ctx: &egui::Context) {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(full) = bin_is_full() {
             if BIN_IS_FULL.swap(full, Ordering::Relaxed) != full {
-                ctx.request_repaint();
+                crate::app::Explorer::wake_windows(&ctx, std::time::Duration::ZERO);
             }
         }
     });
@@ -343,6 +340,12 @@ fn load_job(src: &Source) -> Option<egui::ColorImage> {
     match src {
         Source::Path(p) => load_icon(p),
         Source::RecycleBin { full } => load_bin_icon(*full),
+        #[cfg(windows)]
+        Source::GenericFolder => win_bin::stock_icon(win_bin::SIID_FOLDER),
+        #[cfg(target_os = "linux")]
+        Source::GenericFolder => linux::load_named(&["inode-directory".into(), "folder".into()]),
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Source::GenericFolder => None,
     }
 }
 
@@ -356,6 +359,7 @@ mod win_bin {
 
     type Handle = *mut c_void;
 
+    pub const SIID_FOLDER: i32 = 3;
     const SIID_RECYCLER: i32 = 31;
     const SIID_RECYCLERFULL: i32 = 32;
     const SHGSI_ICON: u32 = 0x100;
@@ -462,8 +466,8 @@ mod win_bin {
         Some(n > 0)
     }
 
-    /// The shell's stock Recycle Bin icon, in the system's large icon size.
-    pub fn icon(full: bool) -> Option<egui::ColorImage> {
+    /// A shell stock icon by `SHSTOCKICONID`, in the system's large icon size.
+    pub fn stock_icon(id: i32) -> Option<egui::ColorImage> {
         let mut sii = StockIconInfo {
             cb_size: size_of::<StockIconInfo>() as u32,
             h_icon: null_mut(),
@@ -472,7 +476,6 @@ mod win_bin {
             path: [0; MAX_PATH],
         };
         unsafe {
-            let id = if full { SIID_RECYCLERFULL } else { SIID_RECYCLER };
             if SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &mut sii) < 0 || sii.h_icon.is_null() {
                 return None;
             }
@@ -480,6 +483,11 @@ mod win_bin {
             DestroyIcon(sii.h_icon);
             img
         }
+    }
+
+    /// The shell's stock Recycle Bin icon, in the system's large icon size.
+    pub fn icon(full: bool) -> Option<egui::ColorImage> {
+        stock_icon(if full { SIID_RECYCLERFULL } else { SIID_RECYCLER })
     }
 
     fn hicon_to_image(hicon: Handle) -> Option<egui::ColorImage> {
@@ -581,12 +589,19 @@ impl IconCache {
                         }
                     };
                     // A panicking shell extension must neither kill the worker nor leave the key pending forever.
-                    let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_job(&job.src)))
-                        .unwrap_or(None);
+                    let img = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_job(&job.src))) {
+                        Ok(img) => img,
+                        Err(_) => {
+                            eprintln!("icon load panicked for {}", job.key);
+                            None
+                        }
+                    };
                     if tx.send(Done { key: job.key, img }).is_err() {
                         return;
                     }
-                    ctx.request_repaint();
+                    // Every window repaints and turns finished icons into textures (`icons_pump`). By id: from a
+                    // worker thread a bare `request_repaint` would reach whichever window is mid-pass.
+                    crate::app::Explorer::wake_windows(&ctx, std::time::Duration::ZERO);
                 })
                 .expect("spawn icon worker");
         }
@@ -607,16 +622,23 @@ impl IconCache {
             }
         }
 
-        // Turn finished icons into textures, a few per frame.
+        self.pump();
+    }
+
+    /// Turns finished icons into textures, a few at a time. Cheap when nothing is waiting: every window pass
+    /// calls it (see `icons_pump`), so an icon shows as soon as its worker is done.
+    pub fn pump(&mut self) {
         for _ in 0..UPLOADS_PER_FRAME {
             let Ok(d) = self.rx.try_recv() else { return self.evict() };
             self.pending.remove(&d.key);
-            let tex = d.img.map(|img| {
-                self.ctx.load_texture(format!("icon:{}", d.key), img, egui::TextureOptions::LINEAR)
-            });
-            self.slots.insert(d.key, Slot { tex, last_used: self.frame });
+            let prev = self.slots.get(&d.key).map_or(0, |s| s.failed);
+            let (tex, failed) = match d.img {
+                Some(img) => (Some(self.ctx.load_texture(format!("icon:{}", d.key), img, egui::TextureOptions::LINEAR)), 0),
+                None => (None, prev.saturating_add(1)),
+            };
+            self.slots.insert(d.key, Slot { tex, last_used: self.frame, failed, retry_at: self.frame + 30 });
         }
-        self.ctx.request_repaint(); // more results may be waiting
+        crate::app::Explorer::wake_windows(&self.ctx, std::time::Duration::ZERO); // more results may be waiting
         self.evict();
     }
 
@@ -632,7 +654,10 @@ impl IconCache {
     pub fn get(&mut self, key: &str, path: &Path) -> Option<egui::TextureHandle> {
         if let Some(slot) = self.slots.get_mut(key) {
             slot.last_used = self.frame;
-            return slot.tex.clone();
+            if slot.tex.is_some() || slot.failed >= MAX_RETRIES || self.frame < slot.retry_at {
+                return slot.tex.clone();
+            }
+            // failed earlier and a retry is due: fall through and queue it again (slot stays, so the counter survives)
         }
         if self.pending.insert(key.to_owned()) {
             let src = if let Some(ico) = key.strip_prefix("ico:") {
@@ -641,16 +666,7 @@ impl IconCache {
             } else if key == BIN_EMPTY || key == BIN_FULL {
                 Source::RecycleBin { full: key == BIN_FULL }
             } else if key == "<dir>" {
-                // shared generic folder icon: never taken from whichever real folder asked first
-                match generic_dir_probe() {
-                    Some(p) => Source::Path(p.to_path_buf()),
-                    None => {
-                        // no probe available: use the built-in folder.svg
-                        self.pending.remove(key);
-                        self.slots.insert(key.to_owned(), Slot { tex: None, last_used: self.frame });
-                        return None;
-                    }
-                }
+                Source::GenericFolder
             } else {
                 Source::Path(path.to_owned())
             };
@@ -672,12 +688,24 @@ thread_local! {
     static ICON_CACHE: RefCell<Option<IconCache>> = const { RefCell::new(None) };
 }
 
+/// Drops the icon cache (textures and worker threads belong to one egui context): called when a window ends
+/// and when a new one starts.
+pub fn icons_reset() {
+    ICON_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
 pub fn icons_begin_frame(ctx: &egui::Context) {
     // Something may have been trashed or restored outside the app while it was in the background.
     if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
         refresh_recycle_bin_state(ctx);
     }
     ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).begin_frame());
+}
+
+/// Turns finished icons into textures. Called by every window pass; `icons_begin_frame` (once per host frame)
+/// also drops jobs that have not started and ages the cache.
+pub fn icons_pump(ctx: &egui::Context) {
+    ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).pump());
 }
 
 /// Draws the platform icon of `path` (cached under `key`); until it is ready, or if the platform has

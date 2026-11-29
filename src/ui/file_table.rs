@@ -179,7 +179,7 @@ fn pin_menu_item(
     actions: &mut Vec<Action>,
 ) {
     let pinned = ui
-        .data(|d| d.get_temp::<Arc<HashSet<PathBuf>>>(Id::unique("pinned_paths")))
+        .data(|d| d.get_temp::<Arc<HashSet<PathBuf>>>(win_id("pinned_paths")))
         .is_some_and(|s| s.contains(target));
 
     if pinned {
@@ -855,6 +855,9 @@ pub(crate) fn table_ui(
                         actions.push(Action::Open(p.clone()));
                         
                     }
+                    if menu_item(ui, m, pal, Some("app"), "Open with…", None, true) {
+                        actions.push(Action::OpenWith(p.clone()));
+                    }
                     // Elevated variants: programs run as administrator, folders open in a new elevated window.
                     let runnable = !e.is_dir
                         && e.path
@@ -968,18 +971,6 @@ pub(crate) fn table_ui(
                         }
                     }
                     ui.separator();
-                    if menu_item(
-                        ui,
-                        m,
-                        pal,
-                        Some("folder"),
-                        "Open containing folder",
-                        None,
-                        true,
-                    ) {
-                        actions.push(Action::OpenContaining(p.clone()));
-                        
-                    }
                     if lnk_resolver::is_lnk(p)
                         && menu_item(ui, m, pal, Some("folder"), "Open shortcut location", None, true)
                     {
