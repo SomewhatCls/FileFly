@@ -243,21 +243,26 @@ impl Explorer {
                                 pal.accent,
                             );
                         }
-                        let in_bin = tabs[idx].trash.is_some();
-                        //draws icon as non-white only for the settings icon.
-                        draw_icon(
-                            ui,
-                            pos2(hdr.left() + m.pad + m.small_icon / 2.0, hdr.center().y),
-                            m.small_icon,
-                            if in_bin {
-                                "recycle_bin"
-                            } else if let Some(page) = tabs[idx].page {
-                                page.icon()
-                            } else {
-                                "folder"
-                            },
-                            if tabs[idx].page.is_some() {pal.text_secondary} else {Color32::WHITE},
-                        );
+                        if let Some(page) = tabs[idx].page {
+                            draw_icon(
+                                ui,
+                                pos2(hdr.left() + m.pad + m.small_icon / 2.0, hdr.center().y),
+                                m.small_icon,
+                                page.icon(),
+                                pal.text_secondary,
+                            );
+                        } else {
+                            let p = &tabs[idx].dir;
+                            draw_path_icon(
+                                ui,
+                                pos2(hdr.left() + m.pad + m.small_icon / 2.0, hdr.center().y),
+                                m.small_icon,
+                                &make_icon_key(true, None, p),
+                                p,
+                                "folder",
+                                pal.text_secondary,
+                            );
+                        }
                         let close_rect = Rect::from_center_size(
                             pos2(hdr.right() - m.pad - m.small_icon / 2.0, hdr.center().y),
                             vec2(m.ctl_h * 0.8, m.ctl_h * 0.8),
