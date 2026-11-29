@@ -251,13 +251,25 @@ impl Explorer {
                             );
                             // Only show close button if tab is almost fully grown.
                             let show_close = (is_active || resp.hovered() || close.hovered()) && grow[i] > 0.95;
-                            draw_icon(
+                            /*draw_icon(
                                 ui,
                                 pos2(rect.left() + m.pad + m.small_icon / 2.0, rect.center().y),
                                 m.small_icon,
                                 tab_icon,
                                 pal.text_secondary,
-                            );
+                            );*/
+                            let center = pos2(rect.left() + m.pad + m.small_icon / 2.0, rect.center().y);
+                            match Path::new(full_path) {
+                                p => draw_path_icon(
+                                    ui,
+                                    center,
+                                    m.small_icon,
+                                    &make_icon_key(true, None, p),
+                                    p,
+                                    tab_icon,
+                                    Color32::WHITE,
+                                ),
+                            }
                             let right_edge = if show_close {
                                 close_rect.left() - m.pad * 0.3
                             } else {
