@@ -36,7 +36,7 @@ fn paint_row_bg(
 }
 
 /// Folder icon (the platform's own when `path` is known, otherwise the built-in `icon`).
-fn draw_nav_icon(ui: &mut Ui, c: egui::Pos2, size: f32, icon: &str, path: Option<&Path>) {
+fn draw_nav_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, icon: &str, path: Option<&Path>) {
     match path {
         Some(p) => draw_path_icon(
             ui,
@@ -47,15 +47,15 @@ fn draw_nav_icon(ui: &mut Ui, c: egui::Pos2, size: f32, icon: &str, path: Option
             icon,
             Color32::WHITE,
         ),
-        None => draw_icon(ui, c, size, icon, Color32::WHITE),
+        None => draw_icon(ui, c, size, icon, pal.text),
     }
 }
 
 /// Drive icon. An unreachable network share gets the built-in icon: asking the shell for its
 /// icon can block on the network.
-fn draw_drive_icon(ui: &mut Ui, c: egui::Pos2, size: f32, d: &DriveInfo) {
+fn draw_drive_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, d: &DriveInfo) {
     if d.total == 0 && d.kind == DriveKind::Network {
-        draw_icon(ui, c, size, "drive", Color32::WHITE);
+        draw_icon(ui, c, size, "drive", pal.text);
     } else {
         draw_path_icon(
             ui,
@@ -307,7 +307,7 @@ pub(crate) fn nav_item_expanded(
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), m.nav_h), Sense::click());
     let inner = rect.shrink2(vec2(0.0, 1.0));
     paint_row_bg(ui, m, pal, inner, &resp, selected.then_some(pal.control), m.font * 1.1);
-    draw_nav_icon(ui, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
+    draw_nav_icon(ui, pal, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
     let tr = Rect::from_min_max(
         pos2(inner.left() + m.pad * 2.3 + m.icon, inner.top()),
         pos2(inner.right() - m.pad, inner.bottom()),
@@ -329,7 +329,7 @@ pub(crate) fn nav_item_collapsed(
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), m.nav_h), Sense::click());
     let inner = rect.shrink2(vec2(0.0, 1.0));
     paint_row_bg(ui, m, pal, inner, &resp, selected.then_some(pal.control), m.font * 1.1);
-    draw_nav_icon(ui, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
+    draw_nav_icon(ui, pal, pos2(collapse_icon_cx(m, inner), inner.center().y), m.icon, icon, path);
     resp.on_hover_text(label)
 }
 
@@ -375,7 +375,7 @@ pub(crate) fn drive_card(
     let x0 = inner.left() + m.pad * 1.5;
     let x1 = inner.right() - m.pad * 1.5;
     let y1 = inner.top() + h * 0.24;
-    draw_drive_icon(ui, pos2(x0 + m.icon / 2.0, y1), m.icon, d);
+    draw_drive_icon(ui, pal, pos2(x0 + m.icon / 2.0, y1), m.icon, d);
     paint_text(
         ui,
         Rect::from_min_max(
@@ -490,7 +490,7 @@ pub(crate) fn drive_collapsed(
             );
             ui.painter().galley(pos, galley, pal.text);
         }
-        None => draw_drive_icon(ui, c, radius * 1.1, d),
+        None => draw_drive_icon(ui, pal, c, radius * 1.1, d),
     }
     resp.on_hover_text(format!("{}\n{}", drive_title(d), drive_info(d)))
 }
