@@ -7,19 +7,102 @@ const TIMEOUT: Duration = Duration::from_millis(1000);
 
 pub(crate) struct TypeAhead {
     text: String,
+    /// Lowercased character currently being cycled by repeated presses of the same key.
+    cycling: Option<char>,
     last_key: Instant,
 }
 
 impl Default for TypeAhead {
     fn default() -> Self {
-        Self { text: String::new(), last_key: Instant::now() }
+        Self { text: String::new(), cycling: None, last_key: Instant::now() }
     }
+}
+
+enum Step {
+    Ignored,
+    Hit(usize),
+    Miss,
 }
 
 impl TypeAhead {
     fn active(&self) -> bool {
         !self.text.is_empty() && self.last_key.elapsed() < TIMEOUT
     }
+
+    /// Processes `typed` against a visible list of `len` items (with `starts(pos, prefix)` testing
+    /// lowercased names). During repeated-key cycling the displayed `text` is kept to that single
+    /// character instead of growing (`"aaa"`).
+    fn step(
+        &mut self,
+        typed: &str,
+        len: usize,
+        current: Option<usize>,
+        starts: impl Fn(usize, &str) -> bool,
+    ) -> Step {
+        if !self.active() {
+            self.text.clear();
+            self.cycling = None;
+        }
+        self.last_key = Instant::now();
+        if self.text.is_empty() && typed.trim().is_empty() {
+            return Step::Ignored; // a leading space is not part of a name
+        }
+
+        // If already cycling a letter and the same key is pressed again, step to the next match
+        // without extending the label.
+        if let Some(ch) = self.cycling {
+            let typed_lc = typed.to_lowercase();
+            if !typed_lc.is_empty() && typed_lc.chars().all(|c| c == ch) {
+                return cycle_char(len, current, ch, &starts).map_or(Step::Miss, Step::Hit);
+            }
+            self.cycling = None;
+        }
+
+        self.text.push_str(typed);
+        let needle = self.text.to_lowercase();
+        if len == 0 {
+            return Step::Miss;
+        }
+        if let Some(pos) = (0..len).find(|&pos| starts(pos, &needle)) {
+            return Step::Hit(pos);
+        }
+        // The same key again and again steps through the names starting with that letter, from the
+        // selected item on, unless a name starts with the whole string.
+        if let Some(first) = repeated_char(&needle) {
+            if let Some(pos) = cycle_char(len, current, first, &starts) {
+                if let Some(c) = self.text.chars().next() {
+                    self.text.truncate(c.len_utf8());
+                }
+                self.cycling = Some(first);
+                return Step::Hit(pos);
+            }
+        }
+        Step::Miss
+    }
+}
+
+/// Returns `Some(c)` if `s` consists of the same character `c` repeated at least twice.
+fn repeated_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    let second = chars.next()?;
+    (second == first && chars.all(|c| c == first)).then_some(first)
+}
+
+/// Finds the next item starting with `ch` after `current`, wrapping around.
+fn cycle_char(
+    len: usize,
+    current: Option<usize>,
+    ch: char,
+    starts: &impl Fn(usize, &str) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    let letter = ch.encode_utf8(&mut buf);
+    let start = current.map_or(0, |c| c + 1);
+    (0..len).map(|k| (start + k) % len).find(|&pos| starts(pos, letter))
 }
 
 /// The system's error sound (nothing elsewhere).
@@ -36,42 +119,6 @@ fn error_beep() {
     }
 }
 
-/// Finds the first visible row whose name starts with `needle` (already lowercased).
-/// When `needle` is the same character repeated (e.g. `"aaa"`) and no name starts with the whole
-/// string, steps through items starting with that character from after `current`, wrapping around.
-fn find_match(
-    len: usize,
-    current: Option<usize>,
-    needle: &str,
-    starts: impl Fn(usize, &str) -> bool,
-) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    if let Some(pos) = (0..len).find(|&pos| starts(pos, needle)) {
-        return Some(pos);
-    }
-    // The same key again and again ("aaa") steps through the names starting with that letter,
-    // from the selected item on, unless a name starts with the whole string.
-    //TODO: On duplication cycling, do not extend the label.
-    let mut chars = needle.chars();
-    let first = chars.next()?;
-    let mut repeated = false;
-    for c in chars {
-        if c != first {
-            return None;
-        }
-        repeated = true;
-    }
-    if !repeated {
-        return None;
-    }
-    let mut buf = [0u8; 4];
-    let letter = first.encode_utf8(&mut buf);
-    let start = current.map_or(0, |c| c + 1);
-    (0..len).map(|k| (start + k) % len).find(|&pos| starts(pos, letter))
-}
-
 impl Explorer {
     /// Extends the typed string by `typed` (or starts a new one after a pause) and selects the first
     /// item of the list, in the order shown, whose name starts with it. Without a match the selection
@@ -81,23 +128,13 @@ impl Explorer {
             return;
         }
         let ta = &mut self.win.typeahead;
-        if !ta.active() {
-            ta.text.clear();
-        }
-        ta.last_key = Instant::now();
-        if ta.text.is_empty() && typed.trim().is_empty() {
-            return; // a leading space is not part of a name
-        }
-        ta.text.push_str(typed);
-        let needle = ta.text.to_lowercase();
         let tab = &mut self.win.tabs[ti];
         if let Some(tr) = tab.trash.as_mut() {
             let current = tr.anchor.filter(|&a| a < tr.view.len());
-            let hit = find_match(tr.view.len(), current, &needle, |pos, s| {
+            match ta.step(typed, tr.view.len(), current, |pos, s| {
                 tr.rows[tr.view[pos]].name_lc.starts_with(s)
-            });
-            match hit {
-                Some(pos) => {
+            }) {
+                Step::Hit(pos) => {
                     let ri = tr.view[pos];
                     tr.selected.clear();
                     tr.selected.insert(ri);
@@ -105,7 +142,8 @@ impl Explorer {
                     tr.scroll_to = Some(pos);
                     tr.scroll_center = true;
                 }
-                None => error_beep(),
+                Step::Miss => error_beep(),
+                Step::Ignored => {}
             }
             return;
         }
@@ -115,17 +153,17 @@ impl Explorer {
             .as_ref()
             .and_then(|a| tab.index_of(a))
             .and_then(|i| tab.view.iter().position(|&v| v == i));
-        let hit = find_match(tab.view.len(), current, &needle, |pos, s| {
+        match ta.step(typed, tab.view.len(), current, |pos, s| {
             src[tab.view[pos]].name.to_lowercase().starts_with(s)
-        });
-        match hit {
-            Some(pos) => {
+        }) {
+            Step::Hit(pos) => {
                 let path = src[tab.view[pos]].path.clone();
                 tab.select_only(path);
                 tab.scroll_to = Some(pos);
                 tab.scroll_center = true;
             }
-            None => error_beep(),
+            Step::Miss => error_beep(),
+            Step::Ignored => {}
         }
     }
 
@@ -154,26 +192,74 @@ impl Explorer {
 mod tests {
     use super::*;
 
-    fn lookup(names: &[&str], current: Option<usize>, needle: &str) -> Option<usize> {
-        find_match(names.len(), current, needle, |pos, s| names[pos].starts_with(s))
+    fn drive(ta: &mut TypeAhead, names: &[&str], current: &mut Option<usize>, typed: &str) -> Option<usize> {
+        match ta.step(typed, names.len(), *current, |pos, s| names[pos].starts_with(s)) {
+            Step::Hit(pos) => {
+                *current = Some(pos);
+                Some(pos)
+            }
+            Step::Miss | Step::Ignored => None,
+        }
     }
 
     #[test]
-    fn prefix_and_cycling() {
-        let names = ["alpha", "apricot", "beta", "aardvark"];
-        // Exact multi-char prefix beats repeated-letter cycling.
-        assert_eq!(lookup(&names, Some(0), "aa"), Some(3));
-        // Repeated letter cycles from after `current` and wraps around.
-        assert_eq!(lookup(&names, Some(0), "aaa"), Some(1));
-        assert_eq!(lookup(&names, Some(1), "aaa"), Some(3));
-        assert_eq!(lookup(&names, Some(3), "aaa"), Some(0));
-        // Multi-char non-repeated miss does not fall back to first letter.
-        assert_eq!(lookup(&names, Some(0), "az"), None);
+    fn cycling_does_not_extend_label() {
+        let names = ["alpha", "apricot", "beta"];
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+
+        // Second and third 'a' cycle through 'a' items while keeping label at "a".
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(1));
+        assert_eq!(ta.text, "a");
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+
+        // A different key exits cycling and refines from "a".
+        assert_eq!(drive(&mut ta, &names, &mut cur, "p"), Some(1));
+        assert_eq!(ta.text, "ap");
     }
 
     #[test]
-    fn empty_list_returns_none() {
-        assert_eq!(lookup(&[], None, "a"), None);
-        assert_eq!(lookup(&[], Some(0), "aa"), None);
+    fn exact_prefix_beats_cycling_then_cycles_all() {
+        let names = ["alpha", "aardvark", "apricot"];
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+
+        // "aa" matches "aardvark" by exact prefix, so the label extends.
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(1));
+        assert_eq!(ta.text, "aa");
+
+        // Next 'a' has no "aaa" match, enters cycling on 'a' and wraps cleanly through all 'a' items.
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(2));
+        assert_eq!(ta.text, "a");
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(1));
+        assert_eq!(ta.text, "a");
+    }
+
+    #[test]
+    fn miss_and_empty_list() {
+        let names = ["alpha", "beta"];
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, " "), None);
+        assert_eq!(ta.text, "");
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(drive(&mut ta, &names, &mut cur, "z"), None);
+        assert_eq!(ta.text, "az");
+
+        let mut empty_ta = TypeAhead::default();
+        let mut empty_cur = None;
+        assert_eq!(drive(&mut empty_ta, &[], &mut empty_cur, "a"), None);
+        assert_eq!(drive(&mut empty_ta, &[], &mut empty_cur, "a"), None);
     }
 }
