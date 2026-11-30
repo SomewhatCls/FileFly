@@ -767,9 +767,11 @@ impl Explorer {
                 input.cancel = true;
             }
             // Undecorated windows have no native resize border: same edge handling as the main window.
-            if self.win.use_custom_window_frame {
-                handle_resize(ui.ctx(), &m);
-            }
+            let resize_cursor = if self.win.use_custom_window_frame {
+                handle_resize(ui.ctx(), &m)
+            } else {
+                None
+            };
 
             // ---- title bar
             egui::Panel::top("pk_title")
@@ -1062,6 +1064,9 @@ impl Explorer {
             } else {
                 ui.painter().rect_filled(ui.ctx().content_rect(),
                                          if !Self::is_maximized(ui.ctx()){corner_radius}else{0.0}, self.win.pal.layer);
+            }
+            if let Some(cursor) = resize_cursor {
+                ui.ctx().set_cursor_icon(cursor);
             }
         });
 
