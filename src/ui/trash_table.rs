@@ -21,6 +21,7 @@ pub(crate) fn trash_table_ui(
         selected,
         anchor,
         scroll_to,
+        scroll_center,
         sort_col,
         sort_asc,
         needs_sort,
@@ -235,13 +236,14 @@ pub(crate) fn trash_table_ui(
                 if is_sel {
                     paint_sel_marker(ui, rect, m, pal);
                 }
-                draw_icon(
-                    ui,
-                    pos2(rect.left() + m.pad + m.icon / 2.0, rect.center().y),
-                    m.icon,
-                    row.icon,
-                    Color32::WHITE,
-                );
+                let icon_center = pos2(rect.left() + m.pad + m.icon / 2.0, rect.center().y);
+                if row.is_dir {
+                    draw_path_icon(ui, icon_center, m.icon, &row.icon_key, Path::new(""), row.icon, pal.text);
+                } else if let Some(p) = row.icon_path.as_deref() {
+                    draw_path_icon(ui, icon_center, m.icon, &row.icon_key, p, row.icon, pal.text);
+                } else {
+                    draw_icon(ui, icon_center, m.icon, row.icon, pal.text);
+                }
                 // When the Size column has been dropped (narrow window), a row whose size is still being
                 // summed keeps its spinner at the row's right edge, and the name makes room for it.
                 let edge_spinner = row.size_pending && !show[2];
@@ -347,7 +349,7 @@ pub(crate) fn trash_table_ui(
                     pos2(ui.max_rect().left(), top + vi as f32 * row_h),
                     vec2(avail, row_h),
                 );
-                ui.scroll_to_rect(target, None);
+                ui.scroll_to_rect(target, std::mem::take(scroll_center).then_some(Align::Center));
             }
         });
 }

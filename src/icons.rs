@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 #[cfg(not(target_os = "linux"))]
 use file_icon_provider::get_file_icon;
 use crate::data::Entry;
@@ -15,6 +16,7 @@ const MAX_SLOTS: usize = 1024;
 const UPLOADS_PER_FRAME: usize = 32;
 const KEEP_FRAMES: u64 = 120;
 const MAX_RETRIES: u8 = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Extensions whose icon depends on the individual file, not just the type.
 #[cfg(windows)]
@@ -146,7 +148,7 @@ struct Slot {
     tex: Option<egui::TextureHandle>, // None = platform has no icon, use built-in
     last_used: u64,
     failed: u8,
-    retry_at: u64,
+    retry_at: Instant,
 }
 
 pub struct IconCache {
@@ -610,10 +612,8 @@ impl IconCache {
         Self { ctx: ctx.clone(), queue, rx, slots: HashMap::new(), pending: HashSet::new(), frame: 0 }
     }
 
-    /// Call once at the top of every frame.
+    /// Call once at the top of every host frame.
     pub fn begin_frame(&mut self) {
-        self.frame += 1;
-
         // Drop jobs that haven't started: whatever is still visible re-queues itself this frame.
         {
             let mut st = self.queue.state.lock().unwrap();
@@ -628,17 +628,36 @@ impl IconCache {
     /// Turns finished icons into textures, a few at a time. Cheap when nothing is waiting: every window pass
     /// calls it (see `icons_pump`), so an icon shows as soon as its worker is done.
     pub fn pump(&mut self) {
+        self.frame += 1;
+        let mut retry_due = false;
+        let mut drained = false;
         for _ in 0..UPLOADS_PER_FRAME {
-            let Ok(d) = self.rx.try_recv() else { return self.evict() };
+            let Ok(d) = self.rx.try_recv() else {
+                drained = true;
+                break;
+            };
             self.pending.remove(&d.key);
             let prev = self.slots.get(&d.key).map_or(0, |s| s.failed);
             let (tex, failed) = match d.img {
                 Some(img) => (Some(self.ctx.load_texture(format!("icon:{}", d.key), img, egui::TextureOptions::LINEAR)), 0),
-                None => (None, prev.saturating_add(1)),
+                None => {
+                    let f = prev.saturating_add(1);
+                    if f < MAX_RETRIES {
+                        retry_due = true;
+                    }
+                    (None, f)
+                }
             };
-            self.slots.insert(d.key, Slot { tex, last_used: self.frame, failed, retry_at: self.frame + 30 });
+            self.slots.insert(
+                d.key,
+                Slot { tex, last_used: self.frame, failed, retry_at: Instant::now() + RETRY_DELAY },
+            );
         }
-        crate::app::Explorer::wake_windows(&self.ctx, std::time::Duration::ZERO); // more results may be waiting
+        if !drained {
+            crate::app::Explorer::wake_windows(&self.ctx, Duration::ZERO); // more results may be waiting
+        } else if retry_due {
+            crate::app::Explorer::wake_windows(&self.ctx, RETRY_DELAY);
+        }
         self.evict();
     }
 
@@ -654,7 +673,7 @@ impl IconCache {
     pub fn get(&mut self, key: &str, path: &Path) -> Option<egui::TextureHandle> {
         if let Some(slot) = self.slots.get_mut(key) {
             slot.last_used = self.frame;
-            if slot.tex.is_some() || slot.failed >= MAX_RETRIES || self.frame < slot.retry_at {
+            if slot.tex.is_some() || slot.failed >= MAX_RETRIES || Instant::now() < slot.retry_at {
                 return slot.tex.clone();
             }
             // failed earlier and a retry is due: fall through and queue it again (slot stays, so the counter survives)
@@ -695,16 +714,16 @@ pub fn icons_reset() {
 }
 
 pub fn icons_begin_frame(ctx: &egui::Context) {
-    // Something may have been trashed or restored outside the app while it was in the background.
-    if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
-        refresh_recycle_bin_state(ctx);
-    }
     ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).begin_frame());
 }
 
 /// Turns finished icons into textures. Called by every window pass; `icons_begin_frame` (once per host frame)
-/// also drops jobs that have not started and ages the cache.
+/// also drops jobs that have not started.
 pub fn icons_pump(ctx: &egui::Context) {
+    // Something may have been trashed or restored outside the app while it was in the background.
+    if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+        refresh_recycle_bin_state(ctx);
+    }
     ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).pump());
 }
 

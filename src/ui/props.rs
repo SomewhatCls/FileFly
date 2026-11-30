@@ -143,20 +143,19 @@ fn props_content(
             icon_for_extension(&p.name.rsplit('.').next().unwrap_or("").to_lowercase())
         };
 
-        // Extract the file extension if the entry isn't a directory.
-        let ext = (!meta
-            .is_dir)
-            .then_some(p.name.split_once('.').map(|x| x.1).filter(|s| !s.is_empty()))
+        // Extract the lowercase file extension if the entry isn't a directory.
+        let ext = (!meta.is_dir)
+            .then(|| p.path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()))
             .flatten();
 
         draw_path_icon(
-                ui,
-                r.center(),
-                icon_size,
-                &make_icon_key(meta.is_dir, ext, &p.path),
-                &p.path,
-                icon,
-                pal.text,
+            ui,
+            r.center(),
+            icon_size,
+            &make_icon_key(meta.is_dir, ext.as_deref(), &p.path),
+            &p.path,
+            icon,
+            pal.text,
         );
 
         ui.vertical(|ui| {
