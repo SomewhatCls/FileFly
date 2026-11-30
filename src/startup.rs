@@ -1,6 +1,6 @@
 //! Process start-up: command line and the host app around `eframe::run_native`.
 
-use crate::peers::forward_open;
+use crate::peers::{join_or_lead, Joined};
 use crate::prelude::*;
 
 /// True if the physical-pixel rectangle touches any connected monitor.
@@ -104,13 +104,15 @@ pub(crate) fn run() -> eframe::Result<()> {
         k += 1;
     }
 
-    // A folder opened from outside while FileFly already runs (with the same elevation) opens as a window of that
-    // instance: one process, one set of operations and locks. Only when there is none does this process go on.
-    if let Some(dir) = &open_dir {
-        if forward_open(&app_dir(), dir, is_elevated(), Duration::from_secs(3)) {
-            return Ok(());
-        }
-    }
+    // Every start, with a folder (`--open`) or without (exe, Start menu, Store tile), joins a FileFly that already runs
+    // with the same elevation: it opens a window there and this process ends. One process, one set of operations and
+    // locks. Normal and elevated starts never join each other (see `peers`). Only when there is no such instance does
+    // this process go on, as the instance; the lock it then holds makes the later starts hand over to it, so it must
+    // live as long as the process (`_instance` is dropped when `run` returns).
+    let _instance = match join_or_lead(&app_dir(), open_dir.as_deref(), is_elevated(), Duration::from_secs(3)) {
+        Joined::Forwarded => return Ok(()),
+        Joined::Lead(lock) => lock,
+    };
 
     // Assumes main.rs is in src/ and logo.ico is in assets/.
     let rgba = image::load_from_memory(include_bytes!("../assets/logo.ico"))

@@ -337,7 +337,8 @@ impl Explorer {
         }
 
         // What other processes handed over: a tab dragged from one of their windows arrives as a new tab, a folder
-        // opened from outside (see `peers::forward_open`) as a window of its own.
+        // opened from outside (see `peers::forward_open`) as a window of its own, and a plain start of the app as a
+        // window at the home folder.
         for handover in self.core.peers.take_inbox() {
             match handover {
                 Handover::Tab(dir) if dir.is_dir() => {
@@ -348,6 +349,16 @@ impl Explorer {
                     });
                 }
                 Handover::Window(dir) if dir.is_dir() => self.open_window(dir, None),
+                Handover::NewWindow => {
+                    // Home, like the "new tab" action; the folder of the focused window if there is no home folder.
+                    let dir = dirs::home_dir().filter(|d| d.is_dir()).or_else(|| {
+                        let w = &self.windows[self.window_index(self.focus).unwrap_or(0)];
+                        Some(w.tabs[w.active].dir.clone())
+                    });
+                    if let Some(dir) = dir {
+                        self.open_window(dir, None);
+                    }
+                }
                 _ => {}
             }
         }
