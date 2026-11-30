@@ -297,10 +297,15 @@ impl Explorer {
         set_custom_folder_icons(
             self.core.settings.folder_icons.iter().map(|(k, v)| (PathBuf::from(k), PathBuf::from(v))),
         );
+        for q in &mut self.core.quick {
+            q.rekey();
+        }
         // Listings that are already on screen were keyed before the change.
-        for t in &mut self.win.tabs {
-            for e in t.entries.iter_mut().chain(t.search_results.iter_mut()).filter(|e| e.is_dir) {
-                e.icon_key = make_icon_key(true, None, &e.path);
+        for w in self.each_window_mut() {
+            for t in &mut w.tabs {
+                for e in t.entries.iter_mut().chain(t.search_results.iter_mut()).filter(|e| e.is_dir) {
+                    e.icon_key = make_icon_key(true, None, &e.path);
+                }
             }
         }
     }

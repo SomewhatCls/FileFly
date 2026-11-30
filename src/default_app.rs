@@ -5,7 +5,7 @@
 //! The keys FileFly creates carry a `FileFlyManaged` marker value, so "restore" only ever removes
 //! what FileFly itself wrote.
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "set-default"))]
 mod imp {
     use std::io;
     use winreg::{enums::*, RegKey};
@@ -118,18 +118,18 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "set-default"))]
 pub use imp::{is_default, restore_default, set_default};
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "set-default")))]
 pub fn is_default() -> bool {
     false
 }
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "set-default")))]
 pub fn set_default() -> std::io::Result<()> {
     Err(std::io::Error::other("Only available on Windows"))
 }
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "set-default")))]
 pub fn restore_default() -> std::io::Result<()> {
     Ok(())
 }

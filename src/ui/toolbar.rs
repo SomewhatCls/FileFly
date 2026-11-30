@@ -219,7 +219,15 @@ pub(crate) fn breadcrumb_bar(
                 for i in (0..first).rev() {
                     let (row, resp) = ui.allocate_exact_size(vec2(w, m.row_h), Sense::click());
                     hover_fill(ui, row, &resp, pal, m);
-                    draw_icon(ui, pos2(row.left() + m.pad + icon / 2.0, row.center().y), icon, "folder", Color32::WHITE);
+                    draw_path_icon(
+                        ui,
+                        pos2(row.left() + m.pad + icon / 2.0, row.center().y),
+                        icon,
+                        &make_icon_key(true, None, &segs[i].1),
+                        &segs[i].1,
+                        "folder",
+                        pal.text,
+                    );
                     let text = Rect::from_min_max(pos2(row.left() + m.pad + icon + gap, row.top()), pos2(row.right() - m.pad, row.bottom()));
                     paint_text(ui, text, &segs[i].0, FontId::proportional(m.font), pal.text, false);
                     if resp.clicked() {
@@ -458,24 +466,14 @@ pub(crate) fn static_address(ui: &mut Ui, m: &Metrics, pal: &Palette, width: f32
         Stroke::new(1.0_f32, pal.control_stroke),
         StrokeKind::Inside,
     );
-    //Settings icon drawn in the settings adress bar
-    if label == "Settings"{
-        draw_icon(
-            ui,
-            pos2(pill.left() + m.pad + m.small_icon / 2.0, pill.center().y),
-            m.small_icon,
-            icon,
-            pal.text_secondary,
-        );
-    }else{
-        draw_icon(
-            ui,
-            pos2(pill.left() + m.pad + m.small_icon / 2.0, pill.center().y),
-            m.small_icon,
-            icon,
-            Color32::WHITE,
-        );
-    }
+    let tint = if icon == "recycle_bin" { pal.text } else { pal.text_secondary };
+    draw_icon(
+        ui,
+        pos2(pill.left() + m.pad + m.small_icon / 2.0, pill.center().y),
+        m.small_icon,
+        icon,
+        tint,
+    );
 
     let tr = Rect::from_min_max(
         pos2(pill.left() + m.pad * 1.8 + m.small_icon, pill.top()),

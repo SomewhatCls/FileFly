@@ -243,13 +243,21 @@ impl Explorer {
                                 pal.accent,
                             );
                         }
-                        if let Some(page) = tabs[idx].page {
+                        if tabs[idx].trash.is_some() {
+                            draw_icon(
+                                ui,
+                                pos2(hdr.left() + m.pad + m.small_icon / 2.0, hdr.center().y),
+                                m.small_icon,
+                                "recycle_bin",
+                                pal.text,
+                            );
+                        } else if let Some(page) = tabs[idx].page {
                             draw_icon(
                                 ui,
                                 pos2(hdr.left() + m.pad + m.small_icon / 2.0, hdr.center().y),
                                 m.small_icon,
                                 page.icon(),
-                                pal.text_secondary,
+                                if page == Page::RecycleBin { pal.text } else { pal.text_secondary },
                             );
                         } else {
                             let p = &tabs[idx].dir;
@@ -260,7 +268,7 @@ impl Explorer {
                                 &make_icon_key(true, None, p),
                                 p,
                                 "folder",
-                                pal.text_secondary,
+                                pal.text,
                             );
                         }
                         let close_rect = Rect::from_center_size(

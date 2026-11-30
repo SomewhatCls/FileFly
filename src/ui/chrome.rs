@@ -303,28 +303,72 @@ fn can_resize(ctx: &egui::Context) -> bool {
     !ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
 }
 
+/// Whether the primary mouse button is physically held down at the OS level.
+/// During an OS modal resize loop (`BeginResize`), winit stops delivering pointer events to egui
+/// while still repainting on `WM_SIZE`; checking the OS button state tells us the resize is still
+/// active so we keep the resize cursor instead of resetting to `CursorIcon::Default`.
+#[cfg(windows)]
+fn primary_mouse_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_SWAPBUTTON: i32 = 23;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    // SAFETY: plain queries with constant arguments.
+    unsafe {
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(vk) < 0
+    }
+}
+
 /// Undecorated windows have no native resize border, so handle the edges ourselves: shows the resize
-/// cursor and (for windows whose input is not filtered by `begin_resize_on_press`) starts the resize.
-pub(crate) fn handle_resize(ctx: &egui::Context, m: &Metrics) {
+/// cursor, starts the OS resize on press, and keeps the resize cursor active across repaints while
+/// the OS resize loop is running. Returns the cursor icon to enforce after widgets are drawn.
+pub(crate) fn handle_resize(ctx: &egui::Context, m: &Metrics) -> Option<egui::CursorIcon> {
+    let active_key = Id::unique(("resize_cursor", ctx.viewport_id()));
     // A new press starts afresh; set below when a resize begins (see `caption_buttons_windows`).
     if ctx.input(|i| i.pointer.primary_pressed()) {
         ctx.data_mut(|d| d.remove_temp::<bool>(win_id("resize_started")));
     }
     if !can_resize(ctx) {
-        return;
+        ctx.data_mut(|d| d.remove_temp::<egui::CursorIcon>(active_key));
+        return None;
     }
-    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-        return;
-    };
-    let Some((dir, cursor)) = resize_edge(ctx.content_rect(), pos, m) else {
-        return;
-    };
+
+    // While an OS resize drag is running, pointer events stop arriving (and `pointer_reset` clears
+    // `hover_pos`), which would otherwise make egui reset the cursor back to a normal pointer on
+    // the first `WM_SIZE` repaint. Keep reporting the resize cursor until the drag ends.
+    if let Some(cursor) = ctx.data(|d| d.get_temp::<egui::CursorIcon>(active_key)) {
+        #[cfg(windows)]
+        let still_resizing = primary_mouse_down();
+        #[cfg(not(windows))]
+        let still_resizing = !ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }))
+        });
+        if still_resizing {
+            ctx.set_cursor_icon(cursor);
+            #[cfg(windows)]
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return Some(cursor);
+        }
+        ctx.data_mut(|d| d.remove_temp::<egui::CursorIcon>(active_key));
+    }
+
+    let pos = ctx.input(|i| i.pointer.hover_pos())?;
+    let (dir, cursor) = resize_edge(ctx.content_rect(), pos, m)?;
     ctx.set_cursor_icon(cursor);
     if ctx.input(|i| i.pointer.primary_pressed()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        ctx.data_mut(|d| d.insert_temp(active_key, cursor));
         ctx.data_mut(|d| d.insert_temp(win_id("resize_started"), true));
         // The OS resize loop swallows the button/touch release (see `Explorer::window_frame`).
         ctx.data_mut(|d| d.insert_temp(win_id("pointer_reset"), true));
         ctx.request_repaint();
     }
+    Some(cursor)
 }

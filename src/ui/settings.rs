@@ -624,7 +624,7 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
         );
     });
     // ---------------------------------------------------------------- Default file manager
-    if cfg!(windows) {
+    if cfg!(windows) && cfg!(feature = "set-default"){
         fl_section(ui, m, pal, "Default file manager (experimental)");
         fl_card(ui, m, pal, |ui| {
             let desc = match &sp.default_error {

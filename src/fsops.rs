@@ -314,7 +314,19 @@ fn remove_empty_dir(path: &Path) -> io::Result<()> {
 /// Removes a file, a link or a whole folder, without following links.
 pub fn remove_existing(path: &Path) -> io::Result<()> {
     let md = fs::symlink_metadata(path)?;
-    if md.is_dir() && !is_link(&md) { fs::remove_dir_all(path) } else { remove_file_or_link(path, &md) }
+    if md.is_dir() && !is_link(&md) {
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            // On Windows, a single read-only file inside a folder makes `remove_dir_all` fail with
+            // PermissionDenied; `delete_for_good` clears the flag per entry without following links.
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
+                delete_for_good(path, &|| false, &|_, _| {}).map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        remove_file_or_link(path, &md)
+    }
 }
 
 /// Deletes a file or folder for good (no Recycle Bin), file by file, so that `cancelled` can stop it in the
@@ -505,12 +517,39 @@ pub fn backup_settled(aside: &Path) {
     journal_settle(aside);
 }
 
+/// Atomically renames `from` to `to`, refusing to overwrite an existing `to` (even if another
+/// program created it after our earlier check).
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
+    if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if occupied(to) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the destination already exists"));
+    }
+    fs::rename(from, to)
+}
+
 /// Final rename of a finished temp item. Antivirus/indexers sometimes hold a just-written file or
 /// folder for a moment, which shows up as "access denied"; a few short retries ride that out.
 fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
     let mut attempt = 0u64;
     loop {
-        match fs::rename(from, to) {
+        match rename_no_replace(from, to) {
             Ok(()) => return Ok(()),
             Err(e) if attempt < 5 && (e.kind() == io::ErrorKind::PermissionDenied || is_sharing_violation(&e)) => {
                 attempt += 1;
@@ -927,7 +966,7 @@ pub fn move_item_with(source: &Path, destination: &Path, prog: &OpProgress) -> i
     }
     prog.checkpoint()?;
     prog.set_current(&file_label(source));
-    match fs::rename(source, destination) {
+    match rename_no_replace(source, destination) {
         Ok(()) => Ok(None),
         Err(e) if is_cross_device(&e) => {
             let bytes = tree_bytes(source, prog)?;
@@ -1370,7 +1409,7 @@ pub fn extract_zip(zip: &Path, dest: &Path, prog: Option<&OpProgress>) -> io::Re
     }
     let result = run_first_available(extract_tools(zip, &tmp), prog).and_then(|_| rename_retry(&tmp, dest));
     if result.is_err() {
-        let _ = remove_existing(&tmp);
+        remove_temp(&tmp);
     }
     journal_settle(&tmp);
     result
@@ -1389,7 +1428,7 @@ pub fn extract_zip_staged(zip: &Path, target: &Path, prog: Option<&OpProgress>) 
         return Err(e);
     }
     if let Err(e) = run_first_available(extract_tools(zip, &tmp), prog) {
-        let _ = remove_existing(&tmp);
+        remove_temp(&tmp);
         journal_settle(&tmp);
         return Err(e);
     }
@@ -1398,7 +1437,7 @@ pub fn extract_zip_staged(zip: &Path, target: &Path, prog: Option<&OpProgress>) 
 
 /// Removes a staging folder (whatever is left in it) and strikes it from the journal.
 pub fn discard_staging(tmp: &Path) {
-    let _ = remove_existing(tmp);
+    remove_temp(tmp);
     journal_settle(tmp);
 }
 
@@ -1522,7 +1561,7 @@ fn clean_leftover(tag: &str, tmp: &Path, dest: &Path, pid: u32) -> bool {
         "part" => remove_existing(tmp).is_ok(),
         "replaced" => {
             if fs::symlink_metadata(dest).is_err() {
-                fs::rename(tmp, dest).is_ok() // the paste never completed: the original goes back
+                rename_no_replace(tmp, dest).is_ok() // the paste never completed: the original goes back
             } else {
                 remove_existing(tmp).is_ok() // the replacement is in place: the old one is garbage
             }
@@ -1534,6 +1573,7 @@ fn clean_leftover(tag: &str, tmp: &Path, dest: &Path, pid: u32) -> bool {
 /// Cleans up what crashed or killed runs left behind. Blocking (can take a while for big copies):
 /// call it from a worker thread at startup.
 pub fn sweep_leftover_temps() {
+    use std::io::Seek;
     let Ok(rd) = fs::read_dir(std::env::temp_dir()) else { return };
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
@@ -1548,7 +1588,6 @@ pub fn sweep_leftover_temps() {
         if f.read_to_string(&mut text).is_err() {
             continue;
         }
-        drop(f);
 
         let mut open: Vec<(String, String, String)> = Vec::new();
         for line in text.lines() {
@@ -1564,11 +1603,15 @@ pub fn sweep_leftover_temps() {
             .filter(|(tag, tmp, dest)| !clean_leftover(tag, Path::new(tmp), Path::new(dest), pid))
             .collect();
         if failed.is_empty() {
+            drop(f); // release the handle before deleting on Windows
             let _ = fs::remove_file(&path);
         } else {
             // (e.g. the item is still locked by antivirus) keep just those for the next start
             let keep: String = failed.iter().map(|(a, b, c)| format!("+\t{a}\t{b}\t{c}\n")).collect();
-            let _ = fs::write(&path, keep);
+            if f.seek(io::SeekFrom::Start(0)).is_ok() && f.set_len(0).is_ok() {
+                let _ = f.write_all(keep.as_bytes());
+            }
+            drop(f);
         }
     }
 }
@@ -1749,7 +1792,41 @@ pub fn folder_outside(real: &Path) -> PathBuf {
 /// Deletes everything unpacked by this process (called on exit).
 pub fn remove_archive_cache() {
     drop(lock(&CACHE_LOCK).take());
-    let _ = fs::remove_dir_all(cache_root());
+    let _ = remove_existing(&cache_root());
+}
+
+/// Only matches `FileFly-archives-<pid>` where `<pid>` is a plain base-10 process id.
+fn archive_cache_pid(name: &OsStr) -> Option<u32> {
+    let rest = name.to_str()?.strip_prefix(CACHE_PREFIX)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn sweep_archive_caches_in(root: &Path, ours: &Path) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for item in rd.flatten() {
+        if archive_cache_pid(&item.file_name()).is_none() || item.path() == ours {
+            continue;
+        }
+        let dir = item.path();
+        let Ok(md) = fs::symlink_metadata(&dir) else { continue };
+        if !md.is_dir() || is_link(&md) {
+            continue;
+        }
+        let stale = match fs::OpenOptions::new().read(true).write(true).open(dir.join(CACHE_LOCK_NAME)) {
+            Ok(lock) => lock.try_lock().is_ok(), // (dropped at the end of this arm's scope: before the delete below)
+            Err(_) => md
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(7 * 24 * 3600)),
+        };
+        if stale {
+            let _ = remove_existing(&dir);
+        }
+    }
 }
 
 /// Removes caches that a crashed or killed instance left in the temp folder. A cache whose `.in-use`
@@ -1757,24 +1834,100 @@ pub fn remove_archive_cache() {
 /// another running FileFly window and is left alone. Caches without a lock file (from older
 /// versions) are only removed once they are a week old.
 pub fn sweep_old_archive_caches() {
-    let Ok(rd) = fs::read_dir(std::env::temp_dir()) else { return };
-    let ours = cache_root();
-    for item in rd.flatten() {
-        if !item.file_name().to_string_lossy().starts_with(CACHE_PREFIX) || item.path() == ours {
-            continue;
+    sweep_archive_caches_in(&std::env::temp_dir(), &cache_root());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fileflytest-fsops-{name}-{}", std::process::id()));
+        let _ = remove_existing(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn remove_existing_deletes_dir_with_readonly_file() {
+        let base = test_dir("ro");
+        let sub = base.join("folder");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("locked.txt");
+        fs::write(&file, b"hello").unwrap();
+        let mut perm = fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&file, perm).unwrap();
+
+        remove_existing(&sub).unwrap();
+        assert!(!occupied(&sub));
+        let _ = remove_existing(&base);
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_existing_destination() {
+        let base = test_dir("noreplace");
+        let src = base.join("src.txt");
+        let dst = base.join("dst.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"existing").unwrap();
+
+        let err = rename_no_replace(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"existing");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+
+        let dst2 = base.join("free.txt");
+        rename_no_replace(&src, &dst2).unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"new");
+        let _ = remove_existing(&base);
+    }
+
+    #[test]
+    fn sweep_archive_caches_ignores_non_pid_names_and_locked_caches() {
+        let base = test_dir("cache");
+        let dead = base.join(format!("{CACHE_PREFIX}424242"));
+        let alive = base.join(format!("{CACHE_PREFIX}434343"));
+        let ours = base.join(format!("{CACHE_PREFIX}444444"));
+        let similar = base.join(format!("{CACHE_PREFIX}backup"));
+        for d in [&dead, &alive, &ours, &similar] {
+            fs::create_dir_all(d).unwrap();
         }
-        let dir = item.path();
-        let stale = match fs::OpenOptions::new().read(true).write(true).open(dir.join(CACHE_LOCK_NAME)) {
-            Ok(lock) => lock.try_lock().is_ok(), // (dropped at the end of this arm's scope: before the delete below)
-            Err(_) => item
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(7 * 24 * 3600)),
-        };
-        if stale {
-            let _ = fs::remove_dir_all(dir);
-        }
+        // Dead cache: unlocked .in-use file -> swept.
+        fs::write(dead.join(CACHE_LOCK_NAME), b"").unwrap();
+        // Alive cache: exclusively locked .in-use file -> kept.
+        let alive_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(alive.join(CACHE_LOCK_NAME))
+            .unwrap();
+        alive_lock.try_lock().unwrap();
+        // Similar non-PID folder (even with an unlocked .in-use file!) -> never touched.
+        fs::write(similar.join(CACHE_LOCK_NAME), b"").unwrap();
+        // Current process cache -> never touched.
+        fs::write(ours.join(CACHE_LOCK_NAME), b"").unwrap();
+
+        sweep_archive_caches_in(&base, &ours);
+
+        assert!(!occupied(&dead));
+        assert!(occupied(&alive));
+        assert!(occupied(&ours));
+        assert!(occupied(&similar));
+
+        drop(alive_lock);
+        let _ = remove_existing(&base);
+    }
+
+    #[test]
+    fn temp_shape_and_is_our_temp_require_exact_tag_and_pid() {
+        assert!(is_our_temp(Path::new(".report.pdf.part-1234-0"), "part", 1234));
+        assert!(is_our_temp(Path::new(".archive.zip.part-1234-2.zip"), "part", 1234));
+        assert!(is_our_temp(Path::new(".notes.replaced-1234-0"), "replaced", 1234));
+        assert!(!is_our_temp(Path::new(".report.pdf.part-9999-0"), "part", 1234));
+        assert!(!is_our_temp(Path::new(".report.pdf.kept-1234-0"), "part", 1234));
+        assert!(!is_our_temp(Path::new("report.pdf.part-1234-0"), "part", 1234));
+        assert!(!is_our_temp(Path::new(".report.pdf.part-1234-abc"), "part", 1234));
     }
 }

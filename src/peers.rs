@@ -8,6 +8,9 @@
 //!                         (refreshed every couple of seconds)
 //!   inbox/<pid>/*.txt   - a folder to open as a tab (one path per file)
 //!   inbox/<pid>/*.win   - a folder to open as a window
+//!   inbox/<pid>/*.new   - (empty) a plain start, no folder: a new window at the usual start folder
+//!   instance.lock, instance-admin.lock
+//!                       - held for the life of the leading process of that elevation (`join_or_lead`)
 
 use crate::waker::Waker;
 use std::{
@@ -117,6 +120,8 @@ pub enum Handover {
     Tab(PathBuf),
     /// A folder opened from outside (the shell, "Show in folder") while this instance runs: a window of its own.
     Window(PathBuf),
+    /// A plain start (exe, Start menu, Store tile: no folder) while this instance runs: a window at the usual start folder.
+    NewWindow,
 }
 
 /// Where a window is on screen, in physical pixels, and when it last had the focus.
@@ -181,18 +186,22 @@ impl Peers {
                     let mut files: Vec<PathBuf> = rd
                         .flatten()
                         .map(|e| e.path())
-                        .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("txt" | "win")))
+                        .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("txt" | "win" | "new")))
                         .collect();
                     files.sort();
                     for p in files {
+                        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or_default();
                         // Read as bytes: a folder name need not be valid UTF-8.
                         if let Ok(bytes) = fs::read(&p) {
-                            if !bytes.is_empty() {
-                                if let Ok(mut v) = inbox.lock() {
-                                    let dir = path_from_bytes(&bytes);
-                                    v.push(if p.extension().is_some_and(|x| x == "win") { Handover::Window(dir) } else { Handover::Tab(dir) });
-                                    got = true;
-                                }
+                            let item = match ext {
+                                "new" => Some(Handover::NewWindow), // carries no folder: the file itself is the request
+                                _ if bytes.is_empty() => None,
+                                "win" => Some(Handover::Window(path_from_bytes(&bytes))),
+                                _ => Some(Handover::Tab(path_from_bytes(&bytes))),
+                            };
+                            if let (Some(item), Ok(mut v)) = (item, inbox.lock()) {
+                                v.push(item);
+                                got = true;
                             }
                         }
                         let _ = fs::remove_file(&p);
@@ -283,14 +292,16 @@ fn write_handover(base: &Path, pid: u32, from: u32, dir: &Path, ext: &str) -> Op
     Some(to)
 }
 
-/// Hands a folder that was opened from outside (the shell, "Show in folder", an elevated relaunch) to an
-/// already running instance of the same elevation, which opens it as a window, so that all non-elevated windows
-/// (and all elevated ones) live in one process with one set of operations and locks. True once that instance has
-/// taken it. False when there is no such instance, or it did not answer within `wait`: the caller then starts as
-/// an instance of its own. Never forwards across elevations: an instance's token decides what its windows may do,
-/// so a normal request must not end up with administrator rights (nor the reverse).
-pub fn forward_open(base: &Path, dir: &Path, elevated: bool, wait: Duration) -> bool {
-    if !dir.is_dir() {
+/// Hands a start of the app to an already running instance of the same elevation, which opens it as a window, so
+/// that all non-elevated windows (and all elevated ones) live in one process with one set of operations and locks:
+/// the folder that was opened from outside (the shell, "Show in folder", an elevated relaunch), or with `dir` None a
+/// plain start (exe, Start menu, Store tile), which becomes a window at the usual start folder. True once that
+/// instance has taken it. False when there is no such instance, or it did not answer within `wait`: the caller then
+/// starts as an instance of its own (`join_or_lead` is the caller that also settles who that is when several start at
+/// once). Never forwards across elevations: an instance's token decides what its windows may do, so a normal request
+/// must not end up with administrator rights (nor the reverse).
+pub fn forward_open(base: &Path, dir: Option<&Path>, elevated: bool, wait: Duration) -> bool {
+    if dir.is_some_and(|d| !d.is_dir()) {
         return false;
     }
     let now = now_ms();
@@ -308,7 +319,11 @@ pub fn forward_open(base: &Path, dir: &Path, elevated: bool, wait: Duration) -> 
         .max();
     let Some((_, pid)) = target else { return false };
     allow_foreground(pid); // so its new window may come to the front instead of flashing in the taskbar
-    let Some(file) = write_handover(base, pid, std::process::id(), dir, "win") else { return false };
+    let (path, ext) = match dir {
+        Some(d) => (d, "win"),
+        None => (Path::new(""), "new"),
+    };
+    let Some(file) = write_handover(base, pid, std::process::id(), path, ext) else { return false };
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
         if !file.exists() {
@@ -320,6 +335,51 @@ pub fn forward_open(base: &Path, dir: &Path, elevated: bool, wait: Duration) -> 
     match fs::remove_file(&file) {
         Ok(()) => false,
         Err(_) => !file.exists(),
+    }
+}
+
+/// What a start does about the instance that may already run (see `join_or_lead`).
+pub enum Joined {
+    /// A running instance of the same elevation took the request (a folder to open, or a new window): this process
+    /// has nothing left to do.
+    Forwarded,
+    /// This process is the instance. The lock it holds (when it could take one) makes every later start of the same
+    /// elevation hand over to it: keep it until the process ends.
+    Lead(Option<fs::File>),
+}
+
+/// The decision of every start, with a folder or without: join the running instance of the same elevation, or become
+/// it. A lock held for the life of the process (the OS frees it when the process ends, however it ends) decides who
+/// leads, so two starts at the same moment cannot both become instances. `forward_open` alone cannot: an instance
+/// registers in `windows/` only once its first window exists, so two simultaneous starts would find nobody and both
+/// go on. A start that does not get the lock waits for the leader to register and hands over to it; when the leader
+/// does not answer within `wait` (hung, or on its way out) it goes on as an instance of its own, without the lock.
+/// The locks are per elevation, like the instances.
+pub fn join_or_lead(base: &Path, dir: Option<&Path>, elevated: bool, wait: Duration) -> Joined {
+    // A folder that does not exist is not a request to join: the new instance shows the error itself.
+    if dir.is_some_and(|d| !d.is_dir()) {
+        return Joined::Lead(None);
+    }
+    let _ = fs::create_dir_all(base);
+    let name = if elevated { "instance-admin.lock" } else { "instance.lock" };
+    let Ok(gate) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(base.join(name)) else {
+        // No lock to be had (read-only folder?): hand over if there is somebody, otherwise start as before.
+        return if forward_open(base, dir, elevated, wait) { Joined::Forwarded } else { Joined::Lead(None) };
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        if gate.try_lock().is_ok() {
+            return Joined::Lead(Some(gate));
+        }
+        // Somebody else leads. It registers once its first window exists: until then there is nobody to hand over to.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return if gate.try_lock().is_ok() { Joined::Lead(Some(gate)) } else { Joined::Lead(None) };
+        }
+        if forward_open(base, dir, elevated, left) {
+            return Joined::Forwarded;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -426,7 +486,7 @@ mod tests {
             }
             None
         });
-        assert!(forward_open(&base, &d, false, Duration::from_secs(2)));
+        assert!(forward_open(&base, Some(&d), false, Duration::from_secs(2)));
         assert_eq!(receiver.join().unwrap(), Some(base.clone()));
         assert!(!base.join("inbox").join("4343").exists(), "nothing went to the elevated instance");
         let _ = fs::remove_dir_all(&base);
@@ -439,10 +499,10 @@ mod tests {
         register(&base, 5002, 20_000, Some(0)); // heartbeat too old: gone
         register(&base, 5003, 100, None); // unmarked (older version): counts as elevated
         let wait = Duration::from_millis(100);
-        assert!(!forward_open(&base, &base, false, wait));
+        assert!(!forward_open(&base, Some(&base), false, wait));
         assert!(!base.join("inbox").exists(), "no hand-over file was even written");
         register(&base, 5004, 100, Some(0));
-        assert!(!forward_open(&base, &base.join("does-not-exist"), false, wait));
+        assert!(!forward_open(&base, Some(&base.join("does-not-exist")), false, wait));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -450,9 +510,65 @@ mod tests {
     fn an_instance_that_does_not_answer_gets_the_request_withdrawn() {
         let base = scratch("deaf");
         register(&base, 6001, 100, Some(0));
-        assert!(!forward_open(&base, &base, false, Duration::from_millis(200)));
+        assert!(!forward_open(&base, Some(&base), false, Duration::from_millis(200)));
         let left = fs::read_dir(base.join("inbox").join("6001")).map(|rd| rd.count()).unwrap_or(0);
         assert_eq!(left, 0, "the caller starts on its own, so nobody may open the folder later");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Plays the receiving instance for a `.new` hand-over: true once it has taken one.
+    fn take_new_window(base: &Path, pid: u32) -> std::thread::JoinHandle<bool> {
+        let inbox = base.join("inbox").join(pid.to_string());
+        std::thread::spawn(move || {
+            for _ in 0..80 {
+                if let Some(f) = fs::read_dir(&inbox).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "new"))) {
+                    fs::remove_file(&f).unwrap();
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        })
+    }
+
+    #[test]
+    fn a_plain_start_is_handed_over_as_a_request_for_a_new_window() {
+        let base = scratch("fwdnew");
+        register(&base, 4242, 100, Some(0));
+        let receiver = take_new_window(&base, 4242);
+        assert!(forward_open(&base, None, false, Duration::from_secs(2)));
+        assert!(receiver.join().unwrap());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_start_leads_and_the_others_hand_over_to_it() {
+        let base = scratch("gate");
+        let first = join_or_lead(&base, None, false, Duration::from_millis(100));
+        assert!(matches!(first, Joined::Lead(Some(_))), "nobody runs: this start leads");
+        // The leader holds the lock but has registered no window and never answers: the wait runs out and this
+        // start goes on as an instance of its own, without the lock.
+        assert!(matches!(join_or_lead(&base, None, false, Duration::from_millis(150)), Joined::Lead(None)));
+        // The elevated instance has a lock of its own.
+        assert!(matches!(join_or_lead(&base, None, true, Duration::from_millis(100)), Joined::Lead(Some(_))));
+        // The leader has a window and takes what is handed over: the start joins it.
+        register(&base, 4242, 100, Some(0));
+        let receiver = take_new_window(&base, 4242);
+        assert!(matches!(join_or_lead(&base, None, false, Duration::from_secs(2)), Joined::Forwarded));
+        assert!(receiver.join().unwrap());
+        // Once the leader is gone its lock is free again.
+        drop(first);
+        assert!(matches!(join_or_lead(&base, None, false, Duration::from_millis(100)), Joined::Lead(Some(_))));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_is_no_request_to_join() {
+        let base = scratch("gatemissing");
+        register(&base, 4242, 100, Some(0));
+        let gone = base.join("does-not-exist");
+        assert!(matches!(join_or_lead(&base, Some(&gone), false, Duration::from_millis(100)), Joined::Lead(None)));
+        assert!(!base.join("inbox").exists(), "nothing was handed over");
         let _ = fs::remove_dir_all(&base);
     }
 }

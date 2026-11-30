@@ -93,7 +93,8 @@ mod imp {
             let k = key(&item);
             index::learn(k.clone(), &original, size);
             keys.insert(k);
-            out.push(make_row(item, name, location, deleted, size, entries, dir_path, is_dir, fmt));
+            let icon_path = dir_path.clone().or_else(|| real_path(&item));
+            out.push(make_row(item, name, location, deleted, size, entries, dir_path, icon_path, is_dir, fmt));
         }
         index::finish(keys);
         Ok(out)
@@ -260,6 +261,9 @@ pub struct TrashRow {
     pub size: Option<u64>,
     pub size_text: String,
     pub icon: &'static str,
+    pub icon_key: String,
+    /// Real path of the trashed item on disk (used to fetch its platform icon).
+    pub icon_path: Option<PathBuf>,
     /// Where a trashed folder really is on disk (see `real_dir`).
     pub dir_path: Option<PathBuf>,
     /// The folder's size is still being summed, or is an old value that is being refreshed.
@@ -287,10 +291,18 @@ fn make_row(
     size: Option<u64>,
     entries: Option<u64>,
     dir_path: Option<PathBuf>,
+    icon_path: Option<PathBuf>,
     is_dir: bool,
     fmt: DateFormat,
 ) -> TrashRow {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| !e.is_empty());
+    let icon_key = if is_dir {
+        "<dir>".to_owned()
+    } else if let Some(p) = icon_path.as_deref() {
+        make_icon_key(false, ext.as_deref(), p)
+    } else {
+        String::new()
+    };
     TrashRow {
         item,
         name_lc: name.to_lowercase(),
@@ -302,7 +314,9 @@ fn make_row(
             (None, None) => "—".to_owned(),
         },
         is_dir,
-        icon: if is_dir { "folder" } else { icon_for_extension(&ext) },
+        icon: if is_dir { "folder" } else { icon_for_extension(ext.as_deref().unwrap_or("")) },
+        icon_key,
+        icon_path,
         name,
         location,
         deleted,

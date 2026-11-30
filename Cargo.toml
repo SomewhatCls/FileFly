@@ -49,5 +49,6 @@ icon = "assets/logo.png"
 desktop_entry = "other/FileFly.desktop"
 
 [features]
-default = ["github-updater"]
+default = ["github-updater", "set-default"]
 github-updater = []
+set-default = []

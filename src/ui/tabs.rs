@@ -14,16 +14,16 @@ impl Explorer {
             active == 0 && !self.core.settings.left_drag_space,
             0.15,
         );
-        let info: Vec<(u64, String, String, &'static str)> = self
+        let info: Vec<(u64, String, String, Option<PathBuf>, &'static str)> = self
             .win.tabs
             .iter()
             .map(|t| {
                 if t.trash.is_some() {
-                    (t.id, t.title(), "Recycle Bin".to_owned(), "recycle_bin")
+                    (t.id, t.title(), "Recycle Bin".to_owned(), None, "recycle_bin")
                 } else if let Some(page) = t.page {
-                    (t.id, t.title(), page.title().to_owned(), page.icon())
+                    (t.id, t.title(), page.title().to_owned(), None, page.icon())
                 } else {
-                    (t.id, t.title(), t.shown_dir().display().to_string(), "folder")
+                    (t.id, t.title(), t.shown_dir().display().to_string(), Some(t.dir.clone()), "folder")
                 }
             })
             .collect();
@@ -184,7 +184,7 @@ impl Explorer {
                             }
                         }
                         let mut tab_rects: Vec<Rect> = Vec::with_capacity(info.len());
-                        for (i, (id, title, full_path, tab_icon)) in info.iter().enumerate() {
+                        for (i, (id, title, full_path, tab_dir, tab_icon)) in info.iter().enumerate() {
                             let w = tab_w * grow[i];
                             let (rect, resp) = ui.allocate_exact_size(vec2(w, m.tab_h), Sense::click_and_drag());
                             let old_clip = ui.clip_rect();
@@ -252,24 +252,28 @@ impl Explorer {
                             // Only show close button if tab is almost fully grown.
                             let show_close = (is_active || resp.hovered() || close.hovered()) && grow[i] > 0.95;
                             let center = pos2(rect.left() + m.pad + m.small_icon / 2.0, rect.center().y);
-                            let p = Path::new(full_path);
-                            if self.win.tabs[self.win.active].page.is_some() {
-                                draw_icon(
+                            if let Some(p) = tab_dir {
+                                draw_path_icon(
                                     ui,
-                                    pos2(rect.left() + m.pad + m.small_icon / 2.0, rect.center().y),
+                                    center,
                                     m.small_icon,
+                                    &make_icon_key(true, None, p),
+                                    p,
                                     tab_icon,
-                                    pal.text_secondary,
+                                    pal.text,
                                 );
                             } else {
-                                draw_path_icon(
-                                ui,
-                                center,
-                                m.small_icon,
-                                &make_icon_key(true, None, p),
-                                p,
-                                tab_icon,
-                                pal.text_secondary,
+                                let tint = if *tab_icon == "recycle_bin" {
+                                    pal.text
+                                } else {
+                                    pal.text_secondary
+                                };
+                                draw_icon(
+                                    ui,
+                                    center,
+                                    m.small_icon,
+                                    tab_icon,
+                                    tint,
                                 );
                             }
                             let right_edge = if show_close {

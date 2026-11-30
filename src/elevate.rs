@@ -132,6 +132,7 @@ pub(crate) fn run_helper(args: &[std::ffi::OsString]) -> i32 {
     if let Some(f) = result_file {
         let _ = fs::write(f, text);
     }
+    finish_journal();
     code
 }
 
@@ -145,7 +146,7 @@ pub(crate) fn run_elevated(op: &AdminOp) -> Result<String, String> {
     if hex.len() > 30_000 {
         return Err("Too many items for one administrator operation. Select fewer items.".to_owned());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = self_exe()?;
     let result = std::env::temp_dir().join(format!("filefly-admin-{}-{}.txt", std::process::id(), now_ms()));
     let params = format!("--admin-op {hex} \"{}\"", result.display());
     let code = imp::shell_runas(&exe, &params, None, true)?;
@@ -160,6 +161,25 @@ pub(crate) fn run_elevated(op: &AdminOp) -> Result<String, String> {
     }
 }
 
+/// The program that starts another FileFly process. Normally this very exe. In the Microsoft Store (MSIX) build
+/// `current_exe()` lies in the package folder, and started from there by path the new process may run without
+/// package identity: it would see the real AppData instead of the package's (other settings, another index cache)
+/// and could not find the package's instances. The package's execution alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\
+/// <exe name>`, declared in the manifest) starts it with identity. Only a real alias counts (a reparse point): a plain
+/// file of that name in that user-writable folder must never be the one that gets elevated.
+fn self_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if imp::is_packaged() {
+        if let (Some(name), Some(local)) = (exe.file_name(), dirs::data_local_dir()) {
+            let alias = local.join("Microsoft").join("WindowsApps").join(name);
+            if imp::is_reparse_point(&alias) {
+                return Ok(alias);
+            }
+        }
+    }
+    Ok(exe)
+}
+
 /// Whether this process runs with administrator rights (cached; it can't change while running).
 pub(crate) fn is_elevated() -> bool {
     static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -168,7 +188,7 @@ pub(crate) fn is_elevated() -> bool {
 
 /// Opens `dir` in a new FileFly window that runs as administrator.
 pub(crate) fn open_folder_elevated(dir: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = self_exe()?;
     let mut d = dir.display().to_string();
     if d.ends_with('\\') {
         d.push('\\'); // a trailing backslash would escape the closing quote
@@ -225,6 +245,25 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
+        fn GetCurrentPackageFullName(len: *mut u32, name: *mut u16) -> i32;
+    }
+
+    /// True when the process has package identity (the MSIX / Microsoft Store build).
+    pub fn is_packaged() -> bool {
+        const ERROR_SUCCESS: i32 = 0;
+        const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+        let mut len = 0u32;
+        matches!(
+            unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) },
+            ERROR_SUCCESS | ERROR_INSUFFICIENT_BUFFER
+        )
+    }
+
+    /// True for a reparse point, which is what an app execution alias is. A missing file is not one.
+    pub fn is_reparse_point(p: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
 
     /// True when the process token is elevated (UAC "run as administrator").
@@ -297,6 +336,12 @@ mod imp {
 mod imp {
     use std::path::Path;
     pub fn is_elevated() -> bool {
+        false
+    }
+    pub fn is_packaged() -> bool {
+        false
+    }
+    pub fn is_reparse_point(_: &Path) -> bool {
         false
     }
     pub fn shell_runas(_: &Path, _: &str, _: Option<&Path>, _: bool) -> Result<Option<u32>, String> {

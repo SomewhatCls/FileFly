@@ -24,6 +24,7 @@ pub(crate) struct TrashState {
     pub(crate) sort_asc: bool,
     pub(crate) needs_sort: bool,
     pub(crate) scroll_to: Option<usize>,
+    pub(crate) scroll_center: bool,
 }
 
 impl TrashState {
@@ -41,6 +42,7 @@ impl TrashState {
             sort_asc: false,
             needs_sort: false,
             scroll_to: None,
+            scroll_center: false,
         }
     }
 }

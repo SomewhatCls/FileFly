@@ -767,9 +767,11 @@ impl Explorer {
                 input.cancel = true;
             }
             // Undecorated windows have no native resize border: same edge handling as the main window.
-            if self.win.use_custom_window_frame {
-                handle_resize(ui.ctx(), &m);
-            }
+            let resize_cursor = if self.win.use_custom_window_frame {
+                handle_resize(ui.ctx(), &m)
+            } else {
+                None
+            };
 
             // ---- title bar
             egui::Panel::top("pk_title")
@@ -820,7 +822,7 @@ impl Explorer {
                             section_label(ui, &m, &pal, "Quick access");
                             for q in quick.iter().filter(|q| q.available) {
                                 let sel = same_path(&q.path, &p.dir);
-                                if nav_item_expanded(ui, &m, &pal, q.icon, Some(q.path.as_path()), &q.label, sel).clicked() {
+                                if nav_item_expanded(ui, &m, &pal, q.icon, Some((q.path.as_path(), q.icon_key.as_str())), &q.label, sel).clicked() {
                                     input.go = Some(q.path.clone());
                                 }
                             }
@@ -1062,6 +1064,9 @@ impl Explorer {
             } else {
                 ui.painter().rect_filled(ui.ctx().content_rect(),
                                          if !Self::is_maximized(ui.ctx()){corner_radius}else{0.0}, self.win.pal.layer);
+            }
+            if let Some(cursor) = resize_cursor {
+                ui.ctx().set_cursor_icon(cursor);
             }
         });
 

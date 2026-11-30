@@ -35,17 +35,17 @@ fn paint_row_bg(
         .rect_filled(pill, CornerRadius::same(2), pal.accent);
 }
 
-/// Folder icon (the platform's own when `path` is known, otherwise the built-in `icon`).
-fn draw_nav_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, icon: &str, path: Option<&Path>) {
+/// Folder or file icon (the platform's own when `path` is known, otherwise the built-in `icon`).
+fn draw_nav_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, icon: &str, path: Option<(&Path, &str)>) {
     match path {
-        Some(p) => draw_path_icon(
+        Some((p, key)) => draw_path_icon(
             ui,
             c,
             size,
-            &make_icon_key(true, None, p),
+            key,
             p,
             icon,
-            Color32::WHITE,
+            pal.text,
         ),
         None => draw_icon(ui, c, size, icon, pal.text),
     }
@@ -64,7 +64,7 @@ fn draw_drive_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, d: &Dri
             &make_icon_key(true, None, &d.mount_point),
             &d.mount_point,
             "drive",
-            Color32::WHITE,
+            pal.text,
         );
     }
 }
@@ -300,7 +300,7 @@ pub(crate) fn nav_item_expanded(
     m: &Metrics,
     pal: &Palette,
     icon: &str,
-    path: Option<&Path>,
+    path: Option<(&Path, &str)>,
     label: &str,
     selected: bool,
 ) -> egui::Response {
@@ -322,7 +322,7 @@ pub(crate) fn nav_item_collapsed(
     m: &Metrics,
     pal: &Palette,
     icon: &str,
-    path: Option<&Path>,
+    path: Option<(&Path, &str)>,
     label: &str,
     selected: bool,
 ) -> egui::Response {
@@ -592,7 +592,7 @@ impl Explorer {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for q in quick.iter().filter(|q| q.available) {
                                     let sel = same_path(&q.path, &cur) && !special_active;
-                                    let path = Some(q.path.as_path());
+                                    let path = Some((q.path.as_path(), q.icon_key.as_str()));
                                     let resp = if collapsed {
                                         nav_item_collapsed(ui, &m, &pal, q.icon, path, &q.label, sel)
                                     } else {

@@ -7,19 +7,102 @@ const TIMEOUT: Duration = Duration::from_millis(1000);
 
 pub(crate) struct TypeAhead {
     text: String,
+    /// Lowercased character currently being cycled by repeated presses of the same key.
+    cycling: Option<char>,
     last_key: Instant,
 }
 
 impl Default for TypeAhead {
     fn default() -> Self {
-        Self { text: String::new(), last_key: Instant::now() }
+        Self { text: String::new(), cycling: None, last_key: Instant::now() }
     }
+}
+
+enum Step {
+    Ignored,
+    Hit(usize),
+    Miss,
 }
 
 impl TypeAhead {
     fn active(&self) -> bool {
         !self.text.is_empty() && self.last_key.elapsed() < TIMEOUT
     }
+
+    /// Processes `typed` against a visible list of `len` items (with `starts(pos, prefix)` testing
+    /// lowercased names). During repeated-key cycling the displayed `text` is kept to that single
+    /// character instead of growing (`"aaa"`).
+    fn step(
+        &mut self,
+        typed: &str,
+        len: usize,
+        current: Option<usize>,
+        starts: impl Fn(usize, &str) -> bool,
+    ) -> Step {
+        if !self.active() {
+            self.text.clear();
+            self.cycling = None;
+        }
+        self.last_key = Instant::now();
+        if self.text.is_empty() && typed.trim().is_empty() {
+            return Step::Ignored; // a leading space is not part of a name
+        }
+
+        // If already cycling a letter and the same key is pressed again, step to the next match
+        // without extending the label.
+        if let Some(ch) = self.cycling {
+            let typed_lc = typed.to_lowercase();
+            if !typed_lc.is_empty() && typed_lc.chars().all(|c| c == ch) {
+                return cycle_char(len, current, ch, &starts).map_or(Step::Miss, Step::Hit);
+            }
+            self.cycling = None;
+        }
+
+        self.text.push_str(typed);
+        let needle = self.text.to_lowercase();
+        if len == 0 {
+            return Step::Miss;
+        }
+        if let Some(pos) = (0..len).find(|&pos| starts(pos, &needle)) {
+            return Step::Hit(pos);
+        }
+        // The same key again and again steps through the names starting with that letter, from the
+        // selected item on, unless a name starts with the whole string.
+        if let Some(first) = repeated_char(&needle) {
+            if let Some(pos) = cycle_char(len, current, first, &starts) {
+                if let Some(c) = self.text.chars().next() {
+                    self.text.truncate(c.len_utf8());
+                }
+                self.cycling = Some(first);
+                return Step::Hit(pos);
+            }
+        }
+        Step::Miss
+    }
+}
+
+/// Returns `Some(c)` if `s` consists of the same character `c` repeated at least twice.
+fn repeated_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    let second = chars.next()?;
+    (second == first && chars.all(|c| c == first)).then_some(first)
+}
+
+/// Finds the next item starting with `ch` after `current`, wrapping around.
+fn cycle_char(
+    len: usize,
+    current: Option<usize>,
+    ch: char,
+    starts: &impl Fn(usize, &str) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    let letter = ch.encode_utf8(&mut buf);
+    let start = current.map_or(0, |c| c + 1);
+    (0..len).map(|k| (start + k) % len).find(|&pos| starts(pos, letter))
 }
 
 /// The system's error sound (nothing elsewhere).
@@ -41,43 +124,46 @@ impl Explorer {
     /// item of the list, in the order shown, whose name starts with it. Without a match the selection
     /// stays where it is.
     pub(crate) fn type_ahead(&mut self, ti: usize, typed: &str) {
+        if self.win.tabs[ti].special() && self.win.tabs[ti].trash.is_none() {
+            return;
+        }
         let ta = &mut self.win.typeahead;
-        if !ta.active() {
-            ta.text.clear();
-        }
-        ta.last_key = Instant::now();
-        if ta.text.is_empty() && typed.trim().is_empty() {
-            return; // a leading space is not part of a name
-        }
-        ta.text.push_str(typed);
-        let needle = ta.text.to_lowercase();
         let tab = &mut self.win.tabs[ti];
-        if tab.special() {
+        if let Some(tr) = tab.trash.as_mut() {
+            let current = tr.anchor.filter(|&a| a < tr.view.len());
+            match ta.step(typed, tr.view.len(), current, |pos, s| {
+                tr.rows[tr.view[pos]].name_lc.starts_with(s)
+            }) {
+                Step::Hit(pos) => {
+                    let ri = tr.view[pos];
+                    tr.selected.clear();
+                    tr.selected.insert(ri);
+                    tr.anchor = Some(pos);
+                    tr.scroll_to = Some(pos);
+                    tr.scroll_center = true;
+                }
+                Step::Miss => error_beep(),
+                Step::Ignored => {}
+            }
             return;
         }
         let src = tab.source();
-        let starts = |pos: usize, needle: &str| src[tab.view[pos]].name.to_lowercase().starts_with(needle);
-        let mut hit = (0..tab.view.len()).find(|&pos| starts(pos, &needle));
-        // The same key again and again ("aaa") steps through the names starting with that letter,
-        // from the selected item on, unless a name starts with the whole string.
-        //TODO: On duplication cycling, do not extend the label.
-        let mut chars = needle.chars();
-        let first = chars.next();
-        if hit.is_none() && needle.chars().count() > 1 && chars.all(|c| Some(c) == first) {
-            let letter = needle.chars().next().map(String::from).unwrap_or_default();
-            let current = tab.anchor.as_ref().and_then(|a| tab.index_of(a)).and_then(|i| tab.view.iter().position(|&v| v == i));
-            let n = tab.view.len();
-            let start = current.map_or(0, |c| c + 1);
-            hit = (0..n).map(|k| (start + k) % n).find(|&pos| starts(pos, &letter));
-        }
-        match hit {
-            Some(pos) => {
+        let current = tab
+            .anchor
+            .as_ref()
+            .and_then(|a| tab.index_of(a))
+            .and_then(|i| tab.view.iter().position(|&v| v == i));
+        match ta.step(typed, tab.view.len(), current, |pos, s| {
+            src[tab.view[pos]].name.to_lowercase().starts_with(s)
+        }) {
+            Step::Hit(pos) => {
                 let path = src[tab.view[pos]].path.clone();
                 tab.select_only(path);
                 tab.scroll_to = Some(pos);
                 tab.scroll_center = true;
             }
-            None => error_beep(),
+            Step::Miss => error_beep(),
+            Step::Ignored => {}
         }
     }
 
@@ -99,5 +185,81 @@ impl Explorer {
         painter.galley(r.min + vec2(pad, pad * 0.5), galley, pal.text);
         // Redraw once more when it expires, so the label goes away without further input.
         ui.ctx().request_repaint_after(TIMEOUT.saturating_sub(ta.last_key.elapsed()) + Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive(ta: &mut TypeAhead, names: &[&str], current: &mut Option<usize>, typed: &str) -> Option<usize> {
+        match ta.step(typed, names.len(), *current, |pos, s| names[pos].starts_with(s)) {
+            Step::Hit(pos) => {
+                *current = Some(pos);
+                Some(pos)
+            }
+            Step::Miss | Step::Ignored => None,
+        }
+    }
+
+    #[test]
+    fn cycling_does_not_extend_label() {
+        let names = ["alpha", "apricot", "beta"];
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+
+        // Second and third 'a' cycle through 'a' items while keeping label at "a".
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(1));
+        assert_eq!(ta.text, "a");
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+
+        // A different key exits cycling and refines from "a".
+        assert_eq!(drive(&mut ta, &names, &mut cur, "p"), Some(1));
+        assert_eq!(ta.text, "ap");
+    }
+
+    #[test]
+    fn exact_prefix_beats_cycling_then_cycles_all() {
+        let names = ["alpha", "aardvark", "apricot"];
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+
+        // "aa" matches "aardvark" by exact prefix, so the label extends.
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(1));
+        assert_eq!(ta.text, "aa");
+
+        // Next 'a' has no "aaa" match, enters cycling on 'a' and wraps cleanly through all 'a' items.
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(2));
+        assert_eq!(ta.text, "a");
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(ta.text, "a");
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(1));
+        assert_eq!(ta.text, "a");
+    }
+
+    #[test]
+    fn miss_and_empty_list() {
+        let names = ["alpha", "beta"];
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, " "), None);
+        assert_eq!(ta.text, "");
+
+        assert_eq!(drive(&mut ta, &names, &mut cur, "a"), Some(0));
+        assert_eq!(drive(&mut ta, &names, &mut cur, "z"), None);
+        assert_eq!(ta.text, "az");
+
+        let mut empty_ta = TypeAhead::default();
+        let mut empty_cur = None;
+        assert_eq!(drive(&mut empty_ta, &[], &mut empty_cur, "a"), None);
+        assert_eq!(drive(&mut empty_ta, &[], &mut empty_cur, "a"), None);
     }
 }

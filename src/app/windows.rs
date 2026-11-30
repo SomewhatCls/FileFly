@@ -501,9 +501,11 @@ impl Explorer {
         self.sync_system(&ctx, native.as_ref());
         self.win.native = native;
         self.track_window(&ctx);
-        if self.win.use_custom_window_frame {
-            handle_resize(&ctx, &self.win.m);
-        }
+        let resize_cursor = if self.win.use_custom_window_frame {
+            handle_resize(&ctx, &self.win.m)
+        } else {
+            None
+        };
         if ctx.input(|i| i.viewport().close_requested()) {
             // This frame draws nothing, and eframe presents it before it applies any viewport command (so
             // `Visible(false)` would be one frame late): hide the OS window right now, or an empty backdrop shows.
@@ -543,6 +545,9 @@ impl Explorer {
         self.draw_interface(ui, &mut actions);
         self.drive_item_drag(ui, &mut actions);
         self.handle_dropped_files(ui);
+        if let Some(cursor) = resize_cursor {
+            ctx.set_cursor_icon(cursor);
+        }
 
         self.ui_props(ui);
         self.ui_confirm(ui);
