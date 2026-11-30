@@ -132,6 +132,7 @@ pub(crate) fn run_helper(args: &[std::ffi::OsString]) -> i32 {
     if let Some(f) = result_file {
         let _ = fs::write(f, text);
     }
+    finish_journal();
     code
 }
 
