@@ -9,6 +9,8 @@ The Microsoft Store version features store-dependent automatic updates and a sig
 	<img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200"/>
 </a>
 
+Microsoft Store versions of FileFly might be outdated, since they depend on a separate certification process by Microsoft.
+
 ## Table of contents
 
 - [Project Background](#project-background)
