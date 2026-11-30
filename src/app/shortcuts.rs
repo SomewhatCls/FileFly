@@ -13,7 +13,7 @@ impl Explorer {
             || self.win.whats_new.is_some();
 
         let in_trash = self.win.tabs[self.win.active].trash.is_some();
-        let in_settings = self.win.tabs[self.win.active].page.is_some();
+        let in_settings = self.win.tabs[self.win.active].page.is_some() && !in_trash;
         let sel: Vec<PathBuf> = if in_trash || in_settings {
             Vec::new()
         } else {
@@ -102,7 +102,7 @@ impl Explorer {
                 }
             }
             // Typing (no shortcut) selects by name.
-            if !in_trash && !i.modifiers.command && !i.modifiers.alt {
+            if !i.modifiers.command && !i.modifiers.alt {
                 let typed: String = i
                     .events
                     .iter()
@@ -153,7 +153,8 @@ impl Explorer {
                     actions.push(Action::Delete(sel.clone()));
                 }
             }
-            if (ev_paste || (paste_edge && i.focused))
+            if !in_trash
+                && (ev_paste || (paste_edge && i.focused))
                 && self.win.last_paste.get().elapsed() > Duration::from_millis(300)
             {
                 self.win.last_paste.set(Instant::now());
