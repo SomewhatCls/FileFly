@@ -34,6 +34,7 @@ pub(crate) struct Core {
     pub(crate) watcher: Option<DirWatcher>,
     pub(crate) index_dir: PathBuf,
     /// What `can_paste` last found, with the clipboard's change counter at that time.
+    #[cfg(windows)]
     pub(crate) clip_probe: std::cell::Cell<Option<(u32, bool)>>,
     pub(crate) jobs_running: usize,
     pub(crate) job_label: String,
@@ -51,7 +52,6 @@ pub(crate) struct Core {
     pub(crate) sys_accent: Option<Accent>,
     pub(crate) last_poll: Instant,
     pub(crate) last_save: Instant,
-    pub(crate) key_state: Option<device_query::DeviceState>,
     /// What the folder-size indexer was last started for; avoids restarting an identical scan.
     pub(crate) index_sig: Option<(u64, usize)>,
     pub(crate) reindex_force: bool,
@@ -382,6 +382,7 @@ impl Explorer {
             git: (git_available() && git_activated).then(|| GitState::new(waker.clone())),
             watcher,
             index_dir,
+            #[cfg(windows)]
             clip_probe: std::cell::Cell::new(None),
             jobs_running: 0,
             job_label: String::new(),
@@ -402,7 +403,6 @@ impl Explorer {
             peers: Peers::new(waker.clone(), &app_dir()),
             transparency: system_transparency(),
             refresh_ui: false,
-            key_state: std::panic::catch_unwind(device_query::DeviceState::new).ok(),
             update: UpdateState::Idle,
             probed_icons: HashSet::new(),
             extract_staging: Vec::new(),
@@ -557,13 +557,21 @@ impl Explorer {
     //paste key detection workaround
     pub(crate) fn paste_key_down(&self) -> bool {
         use device_query::{DeviceQuery, Keycode};
-        let Some(state) = &self.core.key_state else { return false };
-        let keys = state.get_keys();
-        #[cfg(target_os = "macos")]
-        let modifier = keys.contains(&Keycode::Command) || keys.contains(&Keycode::RCommand);
-        #[cfg(not(target_os = "macos"))]
-        let modifier = keys.contains(&Keycode::LControl) || keys.contains(&Keycode::RControl);
-        modifier && keys.contains(&Keycode::V)
+        // Kept thread-local because on Linux/X11 `DeviceState` wraps `Rc<X11Connection>` (`!Send`),
+        // while `Explorer` must be `Send` for `Context::show_viewport_deferred`.
+        thread_local! {
+            static KEY_STATE: Option<device_query::DeviceState> =
+                std::panic::catch_unwind(device_query::DeviceState::new).ok();
+        }
+        KEY_STATE.with(|state| {
+            let Some(state) = state else { return false };
+            let keys = state.get_keys();
+            #[cfg(target_os = "macos")]
+            let modifier = keys.contains(&Keycode::Command) || keys.contains(&Keycode::RCommand);
+            #[cfg(not(target_os = "macos"))]
+            let modifier = keys.contains(&Keycode::LControl) || keys.contains(&Keycode::RControl);
+            modifier && keys.contains(&Keycode::V)
+        })
     }
     // ------------------------------------------------------------------ session
 

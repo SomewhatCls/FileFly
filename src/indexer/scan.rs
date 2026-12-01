@@ -413,7 +413,7 @@ impl Walk<'_> {
             } else if ft.is_dir() {
                 let md = de.metadata().ok();
                 let name = de.file_name();
-                if is_part_name(&name) { continue; }
+                if crate::fsops::is_part_name(&name) { continue; }
                 let path = node.path.join(&name);
                 if super::live::is_pseudo(&path) || md.as_ref().is_some_and(|m| dev_of(m) != node.root.dev) {
                     continue;

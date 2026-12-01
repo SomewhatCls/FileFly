@@ -855,6 +855,7 @@ pub(crate) fn table_ui(
                         actions.push(Action::Open(p.clone()));
                         
                     }
+                    #[cfg(windows)]
                     if menu_item(ui, m, pal, Some("app"), "Open with…", None, true) {
                         actions.push(Action::OpenWith(p.clone()));
                     }
