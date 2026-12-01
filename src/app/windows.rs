@@ -67,10 +67,15 @@ pub(crate) fn show_viewport<T>(
     }
 }
 
+/// Serial of the window currently being drawn (`0` outside `with_window`).
+pub(crate) fn current_window_serial() -> u64 {
+    DRAWING.with(|d| d.get())
+}
+
 /// An egui id for temp data of the window being drawn. egui's data store is shared by all windows, so a key that
 /// is not namespaced by window would be clobbered by the next window drawn. Only valid inside `with_window`.
 pub(crate) fn win_id(key: impl Hash + std::fmt::Debug) -> Id {
-    Id::unique((DRAWING.with(|d| d.get()), key))
+    Id::unique((current_window_serial(), key))
 }
 
 /// The start title of window `serial`: unique, so its OS window can be found (`find_window`) and given the
@@ -210,6 +215,7 @@ impl Explorer {
             self.quit();
         }
         self.windows.remove(i);
+        icons_drop_window(serial);
         self.sync_window_ids();
         if self.focus == serial {
             self.focus = self.windows[0].serial;
@@ -370,7 +376,7 @@ impl Explorer {
         self.ctx = ctx.clone();
         self.run_pending();
         self.pump_core();
-        icons_begin_frame(ctx);
+        icons_pump(ctx);
         sync_fonts(ctx);
         // Sets number dividers globally.
         ctx.all_styles_mut(|style| {
@@ -415,7 +421,7 @@ impl Explorer {
         self.pump_core();
         let Some(i) = self.window_index(serial) else { return }; // closed since it was declared
         let ctx = ui.ctx().clone();
-        icons_pump(&ctx);
+        icons_begin_window(&ctx, serial);
         // Font fallbacks are global; they apply from the next pass on, in every window.
         if sync_fonts(&ctx) {
             self.repaint_all_windows(&ctx);
