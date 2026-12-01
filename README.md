@@ -1,5 +1,15 @@
 # FileFly - a cross-platform, quad-paning file manager
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/60aab92b-76a3-4a78-871d-e3a83e1d5a10" />
+<img width="1392" height="1026" alt="MicaDark" src="https://github.com/user-attachments/assets/22eb2677-2306-4994-bc13-e52630e6ce7e" />
+
+
+## FileFly is now on Microsoft Store!
+The Microsoft Store version features store-dependent automatic updates and a signed msix package, which avoids SmartScreen warnings. Get it here:
+
+<a href="https://apps.microsoft.com/detail/9NNMFJCLVFBS" target="_blank"  rel="noopener noreferrer">
+	<img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200"/>
+</a>
+
+Microsoft Store versions of FileFly might be outdated, since they depend on a separate certification process by Microsoft.
 
 ## Table of contents
 
@@ -9,6 +19,7 @@
 - [Feature Gallery](#feature-gallery)
 - [Shortcuts and Syntax](#shortcuts-and-syntax)
 - [Installation and Updating](#installation-and-updating)
+- [Bug Reporting](#bug-reporting)
 - [Planned Features](#planned-features)
 - [Privacy](#privacy)
 - [Re: Project Background and Quality](#re-project-background-and-quality)
@@ -45,7 +56,7 @@ FileFly supports intelligent paning, with up to 4 directories being open at once
 ### Folder Sizes:
 To obtain folder sizes in Windows File Explorer, one has to individually observe the properties of each folder. In addition, Windows takes a very long time to calculate them. On modern systems, this is unacceptable. Therefore, FileFly indexes folder sizes automatically and saves them in a compact binary format. Folder sizes are shown in the same Row as file sizes.
 ### WSL (Windows Subsystem for Linux):
-WSL support is important to me for development. FileFly not only correctly resolves WSL paths, but also supports network drives in general. As usual, it also opens WSL directories much faster than the Windows File Explorer.
+WSL support is important to me for development. As such, FileFly correctly resolves WSL paths and loads them non-blocking.
 ### Git integration: 
 FileFly shows your current local branch and allows you to checkout different local branches, should you not have unstaged changes for the current branch (This feature has to be turned on in the Settings).
 ### Quick access:
@@ -75,54 +86,71 @@ All common file operations, such as copy, paste, cut (move), delete, rename, dra
 
 ## Feature Gallery
 ### Paning
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/f2311272-e328-451c-8ce6-75c289b57583" />
+<img width="1392" height="1026" alt="Paning" src="https://github.com/user-attachments/assets/16ccc154-4fd7-414b-8e29-8189e27d5663" />
 <br><br>
-<img width="2880" height="1800" alt="image" src="https://github.com/user-attachments/assets/51c866fd-53b3-415d-b361-3467fa4f0de6" />
+<img width="3440" height="1380" alt="4Way" src="https://github.com/user-attachments/assets/ed3cdd73-96ce-4406-8f16-32e37f21fd42" />
+
 
 ### Transparency
 
-- Mica:
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/edb4708d-21e8-4053-8758-9a514ca9bda8" />
+- #### Mica:
+<img width="1392" height="1026" alt="LightMica" src="https://github.com/user-attachments/assets/98797b88-0b38-46ad-b59e-abfcad8ed280" />
+<br><br>
+<img width="1392" height="1026" alt="MicaDark" src="https://github.com/user-attachments/assets/f566260b-caac-49c3-b37d-ac5155c7b97e" />
 <br><br>
 
-- Acrylic:
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/dc9c2222-ad92-4432-b9ba-1c361f454afa" />
+- #### Acrylic:
+<img width="1391" height="1026" alt="AcrylicLight" src="https://github.com/user-attachments/assets/f756959c-d71b-4168-b1ba-cf45ff562701" />
+<br><br>
+<img width="1391" height="1026" alt="AcrylicDark" src="https://github.com/user-attachments/assets/db681c38-244d-4657-a590-41419dbc8ca0" />
 <br><br>
 
-- None:
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/ba8b7656-2fbf-450d-9117-b8e4d48a4f4a" />
-
-### Light and dark modes
-- Dark:
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/220eae20-4da8-44d7-a7da-4c3dcdae5081" />
+-  #### None:
+<img width="1391" height="1026" alt="OpaqueLight" src="https://github.com/user-attachments/assets/1a432a70-471f-4ac0-ba9e-e718fd96a6c2" />
 <br><br>
-
-- Light:
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/404cb686-d65d-4b4d-aa2a-18a4d3d4b04a" />
+<img width="1391" height="1026" alt="OpaqueDark" src="https://github.com/user-attachments/assets/5381d93f-1062-407a-bad8-38a808136d9c" />
 
 ### Compact mode
-<img width="1804" height="1328" alt="image" src="https://github.com/user-attachments/assets/bb4f0690-d82b-49be-abe9-95014e6cd829" />
+<img width="1391" height="1026" alt="Compact" src="https://github.com/user-attachments/assets/4bb2c36e-4649-4bf6-835a-2ba15870410a" />
 
 ### Git integration
-<img width="1178" height="364" alt="image" src="https://github.com/user-attachments/assets/1de97a07-0024-4ae1-a633-856a59a7262f" />
+<img width="1391" height="1026" alt="Git" src="https://github.com/user-attachments/assets/0dd9fe75-edf7-46f6-9744-674118c9394c" />
 
-### Right-click Context menu
-<img width="500" height="1314" alt="image" src="https://github.com/user-attachments/assets/3f5f9432-6790-4424-af34-7e15e738f0db" />
+### Context menu
+<img width="1391" height="1026" alt="Context" src="https://github.com/user-attachments/assets/9fde986d-2028-463a-b5d7-995a6976fedc" />
+
+### Trash bin
+<img width="1391" height="1026" alt="Trash" src="https://github.com/user-attachments/assets/0056e310-b6e5-4d9a-9d99-af9126f90f1c" />
+
+### File operations dialog
+<img width="1391" height="1026" alt="FileOps1" src="https://github.com/user-attachments/assets/cf11a0a9-870e-4d88-a915-64b132104353" />
+<br><br>
+<img width="593" height="297" alt="FileOps2" src="https://github.com/user-attachments/assets/aa939590-c7f3-496f-97c7-111666640f35" />
+<br><br>
+<img width="593" height="631" alt="FileOps3" src="https://github.com/user-attachments/assets/3aafeb4d-29e2-43be-addd-09c71a4de845" />
+
+### Type-to-search
+<img width="1391" height="1026" alt="Typetosearch" src="https://github.com/user-attachments/assets/de6e1254-f0a5-4fa8-90c4-563bff957c88" />
+
+### Settings
+<img width="1391" height="1026" alt="Settings" src="https://github.com/user-attachments/assets/607a4d30-5236-4920-abde-bb90fc0076ee" />
 
 ## Shortcuts and Syntax
 
-FileFly offers many shortcuts:
-- Ctrl+T: New tab
-- Ctrl+W: Close tab or pane
-- Ctrl+C: Copy
-- Ctrl+V: Paste
-- Ctrl+X: Cut (behaves as copy in read only folders)
-- Ctrl+F: Directory search
-- Ctrl+G: System wide search
-- Ctrl+S: Split the current active view into two panes
-- Ctrl+Shift+N: New, empty and extensionless file
-- Ctrl+Shift+F: New, empty folder
+### FileFly offers many shortcuts familiar from file explorer, along with some new ones:
+- Ctrl + T: New tab
+- Ctrl + W: Close tab or pane
+- Ctrl + N: New Window
+- Ctrl + C: Copy
+- Ctrl + V: Paste
+- Ctrl + X: Cut (behaves as copy in read only folders)
+- Ctrl + F: Directory search
+- Ctrl + G: System wide search
+- Ctrl + S: Split the current active view into two panes
+- Ctrl + Shift + N: New, empty folder
+- Ctrl + Shift + F: New, empty and extension-less file
 - Del: Delete selection (move to trash)
+- Shift + Del: Permanent deletion
 - F2: Rename selected file
 - F5: Refresh view
 - Alt+up-arrow: Go to parent directory
@@ -140,10 +168,18 @@ To find files with the given extension .ext.
 FileFly is a free project. As such, I am not capable of paying to sign its executables. [Microsoft SmartScreen](https://en.wikipedia.org/wiki/Microsoft_SmartScreen) might show you a warning when executing FileFly or its installer. As FileFly is a public, fully open source project, it is up to you to trust it.
 ### Windows
 #### Installation:
-On Windows, FileFly is distributed as both a portable (FileFly.exe) as well as an installer. To install it, simply [download](https://github.com/SomewhatCls/FileFly/releases/latest/download/FileFlyInstaller.exe) and execute the latest installer and follow its steps. To uninstall, use the uninstaller in the install location, or the Windows settings.
+The easiest way to install FileFly is through the [Microsoft Store](https://apps.microsoft.com/detail/9nnmfjclvfbs). This provides you with a complete, signed install, avoiding Windows Defender from flagging the App as untrustworthy. It also automatically handles updating through its GUI. However, updates on Microsoft Store can appear delayed.
+
+For the fastest updates, you can install FileFly through the GitHub [releases](https://github.com/SomewhatCls/FileFly/releases/latest/download/FileFlyInstaller.exe). This link leads you to the Installer. If you wish to download the portable instead, click [here](https://github.com/SomewhatCls/FileFly/releases/latest/download/FileFly.exe). If using the installer, simply follow its steps. 
+
+To uninstall a non-portable FIleFly installation, use the Windows provided apps management feature or use the uninstaller, which is in the same location as where FileFly was installed.
 
 #### Updating:
 To update FileFly, simply download the newest installer. This can be done from here, or by pressing the "check" button in the update section of FileFly's settings. If an update was found, FileFly will then offer you a "Download" button, which will download the newest installer release from this github page. You will then have to execute said installer.
+
+With a portable version, said check button will still download the newest Installer. Beware of this.
+
+If you are using the Microsoft Store version, FileFly will be updated through it, and the settings section will not have a check for updates button.
 
 ### Linux
 #### Installation:
@@ -159,28 +195,18 @@ If you then wish to unpack it to access the files mentioned above, execute the f
 ```
 The mentioned files will then be in a folder called "squashfs-root". From there, follow typical instructions for the use of .desktop entries.
 
+If you can't see an AppImage in the newest release: Releases on Linux might be delayed, as I separately test the App on a Linux testing rig before publishing it.
+
 #### Updating:
 To update FileFly, simply download the newest AppImage. This can be done from here, or by pressing the "check" button in the update section of FileFly's settings. If an update was found, FileFly will then offer you a "Download" button, which will download the newest AppImage release from this github page. If updating a proper installation using a .desktop file, replace all extracted files. It is generally not necessary to replace the .desktop file, as it simply needs to point to your executable binary's location. However, it doesn't harm the app to do so.
 
+## Bug Reporting
+
+#### To report bugs, please visit the [issues section](https://github.com/SomewhatCls/FileFly/issues) of this GitHub page. If the bug you are encountering doesn't appear there, feel free to add a new issue.
+
 ## Planned Features
 
-### Eject-able media formatting:
-Currently, FileFly supports eject-able media for reading and writing, as well as updating its status live. However, I would like to allow users to open a formatting menu through the right click context menu.
-
-### A more useful properties Window
-Currently, the properties Window only offers information which you can observe in the file table, as well as the files creation date. I want it to offer more functionality regarding features such as toggling read-only, visibility and more.
-
-### Support for other languages
-Currently, FileFly only supports English. It does however support all UTF-8 characters in file and folder names.
-
-### Default setting
-Currently, file explorer does allow you to set it as your default File Explorer on Windows. However, this does not apply to file picker dialogues, as the file picker is spawned as a child process of an already open FileFly window instead of its own instance.
-
-### Updates
-As of now, FileFly supports fetching updates from its github source. Because FileFly is a free student project, it is not signed. Therefore, I am currently opening the browser to download the installer from its source on Windows, or the AppImage on Linux. I would like to improve this process to support proper installation without user input in the future.
-
-### More customization
-I wish to add more options for customization, regarding things such as fonts and backgrounds.
+#### For information on planned updates, please visit the [issues section](https://github.com/SomewhatCls/FileFly/issues). Your request could already be listed there. If it isn't, feel free to create a new issue.
 
 ## Privacy
 FileFly does NOT collect telemetry. FileFly does NOT share user data.

@@ -868,14 +868,9 @@ pub fn copy_item_with(source: &Path, destination: &Path, prog: &OpProgress) -> i
 /// Windows marks a cut with this format (DROPEFFECT_MOVE = 2); no format means copy.
 #[cfg(windows)]
 const WIN_DROP_EFFECT: &str = "Preferred DropEffect";
-/// GNOME/Nautilus-style file managers: first line is "cut" or "copy", then one URI per line.
-#[cfg(all(unix, not(target_os = "macos")))]
-const GNOME_FILES: &str = "x-special/gnome-copied-files";
-/// KDE/Dolphin marks a cut with "1" in this format.
-#[cfg(all(unix, not(target_os = "macos")))]
-const KDE_CUT: &str = "application/x-kde-cutselection";
 
 /// `canonicalize` yields `\\?\C:\...` on Windows, which many apps can't paste; drop the prefix.
+#[cfg(windows)]
 fn strip_verbatim(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
@@ -887,6 +882,7 @@ fn strip_verbatim(p: &Path) -> PathBuf {
 /// Publishes the items on the system clipboard (with the "cut" marker if `cut`). Nothing is copied
 /// or moved here; whichever app pastes does that. macOS has no native file cut, so there a cut
 /// is published as a plain copy (the source stays in place, nothing can be lost).
+#[cfg(windows)]
 pub fn set_clipboard(paths: &[PathBuf], cut: bool) -> io::Result<()> {
     use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
     let files = paths
@@ -919,6 +915,7 @@ pub fn set_clipboard(paths: &[PathBuf], cut: bool) -> io::Result<()> {
 /// The files on the system clipboard (from this app or any other) and whether they were cut.
 /// `None` if the clipboard holds something else, or only items that no longer exist (which also
 /// covers a finished cut-and-paste, since the sources are gone by then).
+#[cfg(windows)]
 pub fn get_clipboard() -> Option<(Vec<PathBuf>, bool)> {
     use clipboard_rs::{Clipboard, ClipboardContext};
     let ctx = ClipboardContext::new().ok()?;
@@ -1002,8 +999,6 @@ pub fn open_terminal(dir: &Path) -> io::Result<()> {
         }
         return Err(io::Error::new(io::ErrorKind::NotFound, "no terminal emulator found"));
     }
-    #[allow(unreachable_code)]
-    Err(io::Error::new(io::ErrorKind::Unsupported, "not supported here"))
 }
 
 /// Shows the Windows "How do you want to open this?" dialog for `path`.
@@ -1019,14 +1014,6 @@ pub(crate) fn open_with_app(path: &Path) -> std::io::Result<()> {
         .spawn()
         .map(|_| ())
 }
-
-#[cfg(not(windows))]
-pub(crate) fn open_with_dialog(_path: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn open_with_dialog(_path: &Path) {}
 
 pub fn find_peazip() -> Option<PathBuf> {
     #[cfg(windows)]

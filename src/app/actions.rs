@@ -162,6 +162,7 @@ impl Explorer {
                     self.open_path(&p);
                 }
             }
+            #[cfg(windows)]
             Action::OpenWith(p) => {
                 if let Err(e) = open_with_app(&p) {
                     self.win.tabs[ti].error(format!("Could not show the Open with dialog: {e}"));
