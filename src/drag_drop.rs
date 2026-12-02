@@ -194,6 +194,13 @@ impl Explorer {
             return;
         };
 
+        // Any egui widget owning the drag (scrollbar, column divider, tile splitter, sidebar
+        // resizer, pane grip, etc.) takes precedence over row drag-to-copy.
+        if ctx.dragged_id().is_some() {
+            clear(&ctx);
+            return;
+        }
+
         if st.active && esc {
             clear(&ctx);
             self.win.drag_lock = down; // keep ignoring the still-held button
@@ -225,25 +232,23 @@ impl Explorer {
             st.active = true;
         }
 
-        // Where would a release land? A folder row / sidebar entry wins; otherwise the pane under
-        // the pointer (unless the items already live in that folder).
+        // Where would a release land? A folder row / sidebar entry wins; otherwise another
+        // non-searching pane under the pointer (unless the items already live in that folder).
         let mut target: Option<PathBuf> = None;
         let mut pane_rect: Option<Rect> = None;
         if st.active {
             target = st.target.take();
             if target.is_none() {
                 if let Some(p) = latest {
-                    if let Some((tid, r)) = self.win.pane_rects.iter().find(|(_, r)| r.contains(p)) {
-                        if let Some(t) = self.win.tabs.iter().find(|t| t.id == *tid) {
-                            let same = st
-                                .paths
-                                .iter()
-                                .all(|s| s.parent() == Some(t.dir.as_path()));
-                            if !t.special() && !same {
-                                target = Some(t.dir.clone());
-                                pane_rect = Some(*r);
-                            }
-                        }
+                    if let Some((dir, rect)) = pane_drop_target(
+                        &self.win.tabs,
+                        &self.win.pane_rects,
+                        st.tab,
+                        &st.paths,
+                        p,
+                    ) {
+                        target = Some(dir);
+                        pane_rect = Some(rect);
                     }
                 }
             }
@@ -434,4 +439,61 @@ impl Explorer {
     }
 
     // ------------------------------------------------------------------ dialogs
+}
+
+/// Resolves the whole-pane drop target under `pos` (if any) when no specific folder row or sidebar
+/// entry owns the drop. Excludes the drag's own tab, special folders, and active search panes so
+/// dragging search results never highlights or drops onto the search table itself.
+fn pane_drop_target(
+    tabs: &[Tab],
+    pane_rects: &[(u64, Rect)],
+    drag_tab: u64,
+    drag_paths: &[PathBuf],
+    pos: egui::Pos2,
+) -> Option<(PathBuf, Rect)> {
+    let (tid, r) = pane_rects.iter().find(|(_, r)| r.contains(pos))?;
+    let t = tabs.iter().find(|t| t.id == *tid)?;
+    let same = drag_paths
+        .iter()
+        .all(|s| s.parent() == Some(t.dir.as_path()));
+    if *tid != drag_tab && !t.special() && !t.searching() && !same {
+        Some((t.dir.clone(), *r))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_pane_and_source_pane_are_never_whole_pane_drop_targets() {
+        let mut search_tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        search_tab.search = "report".to_owned();
+        let mut other_search_tab = Tab::new(2, PathBuf::from(r"C:\other"));
+        other_search_tab.search = "invoice".to_owned();
+        let normal_tab = Tab::new(3, PathBuf::from(r"C:\dest"));
+
+        let r1 = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
+        let r2 = Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 300.0));
+        let r3 = Rect::from_min_size(pos2(400.0, 0.0), vec2(200.0, 300.0));
+        let tabs = vec![search_tab, other_search_tab, normal_tab];
+        let rects = vec![(1, r1), (2, r2), (3, r3)];
+        // A search result lives in a subdirectory, so its parent != `C:\root` (`same` is false).
+        let dragged = vec![PathBuf::from(r"C:\root\sub\report.txt")];
+
+        // Over its own search pane -> None (no accent border, no accidental copy into C:\root).
+        assert_eq!(pane_drop_target(&tabs, &rects, 1, &dragged, pos2(100.0, 100.0)), None);
+        // Over another pane that is also showing search results -> None.
+        assert_eq!(pane_drop_target(&tabs, &rects, 1, &dragged, pos2(300.0, 100.0)), None);
+        // Over another normal folder pane -> targets C:\dest.
+        assert_eq!(
+            pane_drop_target(&tabs, &rects, 1, &dragged, pos2(500.0, 100.0)),
+            Some((PathBuf::from(r"C:\dest"), r3))
+        );
+        // Dragging a file that already lives in C:\dest over C:\dest -> None.
+        let already_there = vec![PathBuf::from(r"C:\dest\existing.txt")];
+        assert_eq!(pane_drop_target(&tabs, &rects, 1, &already_there, pos2(500.0, 100.0)), None);
+    }
 }

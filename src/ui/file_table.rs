@@ -56,11 +56,25 @@ pub(crate) struct BandUpdate {
     pub(crate) rect: Rect,
 }
 
+/// Left-most x coordinate (in points) where the vertical scrollbar can grab a drag.
+///
+/// Accounts for `ScrollStyle::bar_outer_margin`, `bar_width`, and egui's hit-test expansion
+/// (`interaction.interact_radius`) plus a small safety pad so drags aimed at the floating
+/// scrollbar never arm row drags or rubber-band selection.
+pub(crate) fn scrollbar_left_edge(ui: &Ui, outer_right: f32) -> f32 {
+    let scroll = &ui.spacing().scroll;
+    outer_right
+        - scroll.bar_outer_margin
+        - scroll.bar_width
+        - ui.style().interaction.interact_radius
+        - 2.0
+}
+
 /// Drag-to-select for a virtualised, fixed-row-height list. Call it from inside the `show_rows`
 /// closure (before drawing the rows) with the y of the first row of the whole list.
 pub(crate) fn rubber_band(
     ui: &mut Ui,
-    m: &Metrics,
+    _m: &Metrics,
     id: Id,
     content_top: f32,
     row_h: f32,
@@ -83,7 +97,11 @@ pub(crate) fn rubber_band(
 
     if pressed && enabled && state.is_none() {
         if let Some(press_position) = pos {
-            let on_scrollbar = viewport.contains(press_position) && press_position.x > viewport.right() - m.accessibility_scale * 14.0;
+            // In a vertical-only `ScrollArea`, `ui.clip_rect().right()` extends out to the parent
+            // panel's clip rect (past `m.pad`), whereas `ui.max_rect().right()` is the scroll
+            // area's actual inner/outer right edge where egui anchors the floating scrollbar.
+            let outer_right = ui.max_rect().right().min(viewport.right());
+            let on_scrollbar = press_position.x > scrollbar_left_edge(ui, outer_right);
             // layer_id_at() is None over plain panels and Some(..) over dialogs/menus/popups.
             let covered = ui.layer_id_at(press_position).is_some_and(|l| l != ui.layer_id());
             // Another widget already owns this drag.
@@ -101,7 +119,9 @@ pub(crate) fn rubber_band(
         }
     }
     let mut r = state?;
-    if !down {
+    // `ScrollArea::end()` claims the scrollbar drag after `show_rows` finishes on the press frame,
+    // so abort here as soon as any egui widget owns the drag.
+    if !down || ui.ctx().dragged_id().is_some() {
         ui.data_mut(|d| d.remove_temp::<Rubber>(id));
         return None;
     }
@@ -548,7 +568,7 @@ pub(crate) fn table_ui(
                     None
                 }
             });
-            let sb_x = ui.clip_rect().right() - m.accessibility_scale * 14.0; // keep the scrollbar clear
+            let sb_x = scrollbar_left_edge(ui, body_rect.right().min(ui.clip_rect().right())); // keep the scrollbar clear
             let rows_left = ui.max_rect().left();
             let press_on_row = press_pos.is_some_and(|p| {
                 let y = p.y - content_top;
@@ -622,7 +642,10 @@ pub(crate) fn table_ui(
                 }
                 // Drag to copy: remember a press on this row; highlight folders as drop targets.
                 if let Some(pp) = press_pos.filter(|_| !picker) {
+                    let covered = ui.layer_id_at(pp).is_some_and(|l| l != ui.layer_id());
                     if pp.x <= sb_x
+                        && !covered
+                        && ui.ctx().dragged_id().is_none()
                         && rename.is_none()
                         && rect.contains(pp)
                         && ui.rect_contains_pointer(rect)
@@ -1007,4 +1030,162 @@ pub(crate) fn table_ui(
                 ui.scroll_to_rect(target, std::mem::take(scroll_center).then_some(Align::Center));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn floating_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| {
+            let mut scroll = egui::style::ScrollStyle::floating();
+            scroll.bar_width = 6.0;
+            scroll.bar_outer_margin = 2.0;
+            s.spacing.scroll = scroll;
+            s.interaction.interact_radius = 5.0;
+        });
+        ctx
+    }
+
+    fn pointer_input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scrollbar_drag_does_not_start_rubber_band_or_overlap_row_drag_zone() {
+        let ctx = floating_ctx();
+        let m = Metrics::new(14.0, 1.0, false);
+        let pad = m.pad;
+        let mut outer_right = 0.0_f32;
+        let mut sb_x = 0.0_f32;
+
+        let mut clip_right = 0.0_f32;
+        // Prime layout so ScrollArea knows its content height and scrollbar geometry.
+        let run_frame = |ctx: &egui::Context,
+                         input: egui::RawInput,
+                         outer_right: &mut f32,
+                         clip_right: &mut f32,
+                         sb_x: &mut f32|
+         -> Option<BandUpdate> {
+            let mut band_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let full = ui.max_rect();
+                        let inner = Rect::from_min_max(
+                            pos2(full.left() + pad, full.top()),
+                            pos2(full.right() - pad, full.bottom()),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                            let body_rect = ui.available_rect_before_wrap();
+                            *outer_right = body_rect.right();
+                            let band_hit = Rect::from_min_max(
+                                pos2(full.left(), body_rect.top()),
+                                full.max,
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("test_scroll")
+                                .scroll_source(ScrollSource {
+                                    drag: DragScroll::Never,
+                                    ..Default::default()
+                                })
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 24.0, 100, |ui, range| {
+                                    let content_top = ui.max_rect().top() - range.start as f32 * 24.0;
+                                    *clip_right = ui.clip_rect().right();
+                                    *sb_x = scrollbar_left_edge(
+                                        ui,
+                                        body_rect.right().min(ui.clip_rect().right()),
+                                    );
+                                    band_out = rubber_band(
+                                        ui,
+                                        &m,
+                                        Id::unique("test_rubber"),
+                                        content_top,
+                                        24.0,
+                                        100,
+                                        true,
+                                        band_hit,
+                                    );
+                                    for _ in range {
+                                        ui.allocate_exact_size(vec2(body_rect.width(), 24.0), Sense::click());
+                                    }
+                                });
+                        });
+                    });
+            });
+            out.textures_delta.clear();
+            band_out
+        };
+
+        // Frame 1 measures content height; frame 2 animates and registers the scrollbar widget
+        // while the pointer hovers the scrollbar (just like a user moving to grab it).
+        run_frame(&ctx, pointer_input(0.0, vec![]), &mut outer_right, &mut clip_right, &mut sb_x);
+        // The floating scrollbar sits at `[outer_right - 8, outer_right - 2]`, and its left grab
+        // edge including `interact_radius` is `outer_right - 13`.
+        let egui_grab_left = outer_right - 2.0 - 6.0 - 5.0;
+        assert!(
+            sb_x < egui_grab_left,
+            "sb_x ({sb_x}) must sit strictly left of egui's scrollbar grab edge ({egui_grab_left})"
+        );
+
+        // Grab the left edge of the visible floating scrollbar thumb (`outer_right - 7.0`, inside
+        // `[outer_right - 8, outer_right - 2]`). Previously `ui.clip_rect().right()` extended past
+        // the `m.pad` gutter (`+8.0`), so `clip_right - 14.0` landed at `outer_right - 6.0` — right
+        // inside the scrollbar thumb — and armed `ItemDrag` on the row below.
+        let grab_pos = pos2(outer_right - 7.0, 40.0);
+        let drag_pos = pos2(outer_right - 7.0, 110.0);
+        assert!(
+            grab_pos.x <= clip_right - 14.0,
+            "regression check: old clip_rect heuristic overlapped the scrollbar thumb (grab={}, old_sb_x={})",
+            grab_pos.x,
+            clip_right - 14.0
+        );
+        run_frame(
+            &ctx,
+            pointer_input(0.2, vec![egui::Event::PointerMoved(grab_pos)]),
+            &mut outer_right,
+            &mut clip_right,
+            &mut sb_x,
+        );
+        let b1 = run_frame(
+            &ctx,
+            pointer_input(
+                0.4,
+                vec![egui::Event::PointerButton {
+                    pos: grab_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                }],
+            ),
+            &mut outer_right,
+            &mut clip_right,
+            &mut sb_x,
+        );
+        let b2 = run_frame(
+            &ctx,
+            pointer_input(0.6, vec![egui::Event::PointerMoved(drag_pos)]),
+            &mut outer_right,
+            &mut clip_right,
+            &mut sb_x,
+        );
+        assert!(b1.is_none() && b2.is_none(), "dragging the scrollbar must never start rubber_band");
+        assert!(
+            ctx.dragged_id().is_some(),
+            "egui's scrollbar should own the drag when grabbing the scrollbar thumb"
+        );
+        assert!(
+            grab_pos.x > sb_x,
+            "grab position ({}) must be excluded from row ItemDrag (sb_x = {sb_x})",
+            grab_pos.x
+        );
+    }
 }

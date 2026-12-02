@@ -13,8 +13,8 @@ use crate::data::Entry;
 const ICON_SIZE: u16 = 32;
 const THREADS: usize = 4;
 const MAX_SLOTS: usize = 1024;
+const EVICT_BATCH: usize = 64;
 const UPLOADS_PER_FRAME: usize = 32;
-const KEEP_FRAMES: u64 = 120;
 const MAX_RETRIES: u8 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -119,23 +119,43 @@ enum Source {
     Path(PathBuf),
     /// The system Recycle Bin / trash can, empty or full.
     RecycleBin { full: bool },
-    GenericFolder,
+    /// Shared generic folder icon (`"<dir>"`).
+    GenericFolder { fallback_path: PathBuf },
+    /// Shared generic file icon (`"<file>"`).
+    GenericFile { fallback_path: PathBuf },
+    /// Shared per-extension icon (`".txt"`, `".png"`, ...), resolved by extension on Windows/Linux
+    /// so an inaccessible or deleted search-result path cannot poison the shared key.
+    Extension { ext: String, fallback_path: PathBuf },
+}
+
+impl Source {
+    fn is_fast(&self) -> bool {
+        !matches!(self, Source::Path(_))
+    }
 }
 
 struct Job {
     key: String,
     src: Source,
+    /// Window serials that asked for this key in their latest pass (`0` outside a window).
+    owners: Vec<u64>,
 }
 
 struct Done {
     key: String,
     img: Option<egui::ColorImage>,
+    /// Path attempted when the load ran (only used to avoid poisoning a shared key from one bad path).
+    tried_path: Option<PathBuf>,
 }
 
 /// `closed` lives inside the mutex: set outside it, the flag could flip between a worker's check
 /// and its `wait`, and the wake-up would be lost.
 struct QueueState {
-    jobs: VecDeque<Job>,
+    /// Fast/shared jobs (`<dir>`, `<file>`, `.ext`, Recycle Bin): served by a dedicated fast worker
+    /// so slow per-file lookups (`.exe`, `.lnk`, ...) can never starve them.
+    fast: VecDeque<Job>,
+    /// Per-path jobs (`.exe`, `.lnk`, `.ico`, special folders, drives).
+    slow: VecDeque<Job>,
     closed: bool,
 }
 
@@ -149,6 +169,7 @@ struct Slot {
     last_used: u64,
     failed: u8,
     retry_at: Instant,
+    failed_path: Option<PathBuf>,
 }
 
 pub struct IconCache {
@@ -343,11 +364,27 @@ fn load_job(src: &Source) -> Option<egui::ColorImage> {
         Source::Path(p) => load_icon(p),
         Source::RecycleBin { full } => load_bin_icon(*full),
         #[cfg(windows)]
-        Source::GenericFolder => win_bin::stock_icon(win_bin::SIID_FOLDER),
+        Source::GenericFolder { .. } => win_bin::stock_icon(win_bin::SIID_FOLDER),
         #[cfg(target_os = "linux")]
-        Source::GenericFolder => linux::load_named(&["inode-directory".into(), "folder".into()]),
+        Source::GenericFolder { .. } => linux::load_named(&["inode-directory".into(), "folder".into()]),
         #[cfg(not(any(windows, target_os = "linux")))]
-        Source::GenericFolder => None,
+        Source::GenericFolder { fallback_path } => {
+            (!fallback_path.as_os_str().is_empty()).then(|| load_icon(fallback_path)).flatten()
+        }
+        #[cfg(windows)]
+        Source::GenericFile { .. } => win_bin::ext_icon("file")
+            .or_else(|| win_bin::stock_icon(win_bin::SIID_DOCNOASSOC)),
+        #[cfg(target_os = "linux")]
+        Source::GenericFile { .. } => linux::load_named(&["application-x-generic".into(), "text-x-generic".into()]),
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Source::GenericFile { fallback_path } => load_icon(fallback_path),
+        #[cfg(windows)]
+        Source::Extension { ext, .. } => win_bin::ext_icon(&format!("file{ext}"))
+            .or_else(|| win_bin::stock_icon(win_bin::SIID_DOCNOASSOC)),
+        #[cfg(target_os = "linux")]
+        Source::Extension { ext, .. } => linux::load(Path::new(&format!("file{ext}"))),
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Source::Extension { fallback_path, .. } => load_icon(fallback_path),
     }
 }
 
@@ -361,11 +398,18 @@ mod win_bin {
 
     type Handle = *mut c_void;
 
+    pub const SIID_DOCNOASSOC: i32 = 0;
     pub const SIID_FOLDER: i32 = 3;
     const SIID_RECYCLER: i32 = 31;
     const SIID_RECYCLERFULL: i32 = 32;
     const SHGSI_ICON: u32 = 0x100;
     const SHGSI_LARGEICON: u32 = 0x0;
+    const SHGFI_ICON: u32 = 0x100;
+    const SHGFI_LARGEICON: u32 = 0x0;
+    const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     const MAX_PATH: usize = 260;
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
@@ -377,6 +421,15 @@ mod win_bin {
         sys_image_index: i32,
         icon: i32,
         path: [u16; MAX_PATH],
+    }
+
+    #[repr(C)]
+    struct ShFileInfoW {
+        h_icon: Handle,
+        i_icon: i32,
+        dw_attributes: u32,
+        display_name: [u16; MAX_PATH],
+        type_name: [u16; 80],
     }
 
     /// `SHQUERYRBINFO` is declared with 1-byte packing in shellapi.h.
@@ -428,9 +481,22 @@ mod win_bin {
         colors: [u32; 1],
     }
 
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHGetStockIconInfo(siid: i32, flags: u32, info: *mut StockIconInfo) -> i32;
+        fn SHGetFileInfoW(
+            path: *const u16,
+            file_attributes: u32,
+            info: *mut ShFileInfoW,
+            cb_file_info: u32,
+            flags: u32,
+        ) -> usize;
         fn SHQueryRecycleBinW(root: *const u16, info: *mut QueryRbInfo) -> i32;
     }
 
@@ -455,6 +521,24 @@ mod win_bin {
             usage: u32,
         ) -> i32;
         fn DeleteObject(obj: Handle) -> i32;
+    }
+
+    /// Initializes STA COM on a worker thread for shell icon calls (`SHGetFileInfoW` / `SHGetStockIconInfo`).
+    pub struct ComGuard(bool);
+
+    impl ComGuard {
+        pub fn init() -> Self {
+            let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            Self(hr >= 0)
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
 
     /// Item count of all bins together (can touch every drive, hence never on the UI thread).
@@ -487,6 +571,35 @@ mod win_bin {
         }
     }
 
+    /// The shell's registered file-type icon for a synthetic filename (e.g. `"file.txt"` or `"file"`),
+    /// queried purely by extension without touching the filesystem.
+    pub fn ext_icon(fake_name: &str) -> Option<egui::ColorImage> {
+        let mut wide: Vec<u16> = fake_name.encode_utf16().filter(|&c| c != 0).collect();
+        wide.push(0);
+        let mut sfi = ShFileInfoW {
+            h_icon: null_mut(),
+            i_icon: 0,
+            dw_attributes: 0,
+            display_name: [0; MAX_PATH],
+            type_name: [0; 80],
+        };
+        unsafe {
+            let ok = SHGetFileInfoW(
+                wide.as_ptr(),
+                FILE_ATTRIBUTE_NORMAL,
+                &mut sfi,
+                size_of::<ShFileInfoW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if ok == 0 || sfi.h_icon.is_null() {
+                return None;
+            }
+            let img = hicon_to_image(sfi.h_icon);
+            DestroyIcon(sfi.h_icon);
+            img
+        }
+    }
+
     /// The shell's stock Recycle Bin icon, in the system's large icon size.
     pub fn icon(full: bool) -> Option<egui::ColorImage> {
         stock_icon(if full { SIID_RECYCLERFULL } else { SIID_RECYCLER })
@@ -498,7 +611,7 @@ mod win_bin {
             if GetIconInfo(hicon, &mut ii) == 0 {
                 return None;
             }
-            let img = bitmap_to_image(ii.hbm_color);
+            let img = bitmap_to_image(ii.hbm_color, ii.hbm_mask);
             for bmp in [ii.hbm_color, ii.hbm_mask] {
                 if !bmp.is_null() {
                     DeleteObject(bmp);
@@ -508,9 +621,9 @@ mod win_bin {
         }
     }
 
-    /// Reads a 32-bit colour bitmap with an alpha channel. Anything without alpha gives `None`
-    /// (the caller then shows the built-in icon).
-    fn bitmap_to_image(hbm: Handle) -> Option<egui::ColorImage> {
+    /// Reads an icon's colour bitmap (32-bit RGBA), falling back to its AND-mask when a legacy
+    /// icon carries no alpha channel in `hbm_color`.
+    fn bitmap_to_image(hbm: Handle, hbm_mask: Handle) -> Option<egui::ColorImage> {
         if hbm.is_null() {
             return None;
         }
@@ -531,7 +644,7 @@ mod win_bin {
                 return None;
             }
             let (w, h) = (bm.bm_width, bm.bm_height);
-            let mut bmi = BitmapInfo {
+            let make_bmi = || BitmapInfo {
                 header: BitmapInfoHeader {
                     size: size_of::<BitmapInfoHeader>() as u32,
                     width: w,
@@ -547,63 +660,146 @@ mod win_bin {
                 },
                 colors: [0],
             };
+            let mut bmi = make_bmi();
             let mut px = vec![0u8; w as usize * h as usize * 4];
             let hdc = GetDC(null_mut());
             let lines = GetDIBits(hdc, hbm, 0, h as u32, px.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
-            ReleaseDC(null_mut(), hdc);
             if lines == 0 {
+                ReleaseDC(null_mut(), hdc);
                 return None;
             }
             for p in px.chunks_exact_mut(4) {
                 p.swap(0, 2); // BGRA -> RGBA
             }
             if px.chunks_exact(4).all(|p| p[3] == 0) {
-                return None;
+                if hbm_mask.is_null() {
+                    ReleaseDC(null_mut(), hdc);
+                    return None;
+                }
+                let mut mask_bmi = make_bmi();
+                let mut mask_px = vec![0u8; w as usize * h as usize * 4];
+                let mlines = GetDIBits(hdc, hbm_mask, 0, h as u32, mask_px.as_mut_ptr().cast(), &mut mask_bmi, DIB_RGB_COLORS);
+                ReleaseDC(null_mut(), hdc);
+                if mlines == 0 {
+                    return None;
+                }
+                for (p, m) in px.chunks_exact_mut(4).zip(mask_px.chunks_exact(4)) {
+                    if m[0] == 0 {
+                        p[3] = 255;
+                    } else {
+                        p.copy_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+                if px.chunks_exact(4).all(|p| p[3] == 0) {
+                    return None;
+                }
+            } else {
+                ReleaseDC(null_mut(), hdc);
             }
             Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px))
         }
     }
 }
 
+fn is_pinned_key(key: &str) -> bool {
+    matches!(key, "<dir>" | "<file>" | BIN_EMPTY | BIN_FULL)
+}
+
+fn is_ext_key(key: &str) -> bool {
+    key.starts_with('.') && !key.contains(['/', '\\'])
+}
+
+fn is_shared_key(key: &str) -> bool {
+    is_pinned_key(key) || is_ext_key(key)
+}
+
+fn prune_owner(jobs: &mut VecDeque<Job>, pending: &mut HashSet<String>, owner: u64) {
+    jobs.retain_mut(|j| {
+        j.owners.retain(|&o| o != owner);
+        if j.owners.is_empty() {
+            pending.remove(&j.key);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn attach_owner(jobs: &mut VecDeque<Job>, key: &str, owner: u64) -> bool {
+    for j in jobs.iter_mut() {
+        if j.key == key {
+            if !j.owners.contains(&owner) {
+                j.owners.push(owner);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 impl IconCache {
     pub fn new(ctx: &egui::Context) -> Self {
         let queue = Arc::new(Queue {
-            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }),
+            state: Mutex::new(QueueState {
+                fast: VecDeque::new(),
+                slow: VecDeque::new(),
+                closed: false,
+            }),
             cv: Condvar::new(),
         });
         let (tx, rx) = mpsc::channel();
 
         for i in 0..THREADS {
             let (q, tx, ctx) = (queue.clone(), tx.clone(), ctx.clone());
+            // Worker 0 is reserved for fast/shared icons (`<dir>`, `<file>`, `.ext`, Recycle Bin)
+            // so slow per-file lookups (`.exe`, `.lnk`, ...) during a search can never starve them.
+            let fast_only = i == 0;
             std::thread::Builder::new()
                 .name(format!("icon-worker-{i}"))
-                .spawn(move || loop {
-                    let job = {
-                        let mut g = q.state.lock().unwrap();
-                        loop {
-                            if g.closed {
-                                return;
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let _com = win_bin::ComGuard::init();
+
+                    loop {
+                        let job = {
+                            let mut g = q.state.lock().unwrap();
+                            loop {
+                                if g.closed {
+                                    return;
+                                }
+                                if let Some(j) = g.fast.pop_front() {
+                                    break j;
+                                }
+                                if !fast_only {
+                                    if let Some(j) = g.slow.pop_front() {
+                                        break j;
+                                    }
+                                }
+                                g = q.cv.wait(g).unwrap();
                             }
-                            if let Some(j) = g.jobs.pop_front() {
-                                break j;
+                        };
+                        let tried_path = match &job.src {
+                            Source::Path(p) => Some(p.clone()),
+                            Source::GenericFolder { fallback_path }
+                            | Source::GenericFile { fallback_path }
+                            | Source::Extension { fallback_path, .. } => Some(fallback_path.clone()),
+                            Source::RecycleBin { .. } => None,
+                        };
+                        // A panicking shell extension must neither kill the worker nor leave the key pending forever.
+                        let img = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_job(&job.src))) {
+                            Ok(img) => img,
+                            Err(_) => {
+                                eprintln!("icon load panicked for {}", job.key);
+                                None
                             }
-                            g = q.cv.wait(g).unwrap();
+                        };
+                        if tx.send(Done { key: job.key, img, tried_path }).is_err() {
+                            return;
                         }
-                    };
-                    // A panicking shell extension must neither kill the worker nor leave the key pending forever.
-                    let img = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_job(&job.src))) {
-                        Ok(img) => img,
-                        Err(_) => {
-                            eprintln!("icon load panicked for {}", job.key);
-                            None
-                        }
-                    };
-                    if tx.send(Done { key: job.key, img }).is_err() {
-                        return;
+                        // Every window repaints and turns finished icons into textures (`icons_pump`). By id: from a
+                        // worker thread a bare `request_repaint` would reach whichever window is mid-pass.
+                        crate::app::Explorer::wake_windows(&ctx, std::time::Duration::ZERO);
                     }
-                    // Every window repaints and turns finished icons into textures (`icons_pump`). By id: from a
-                    // worker thread a bare `request_repaint` would reach whichever window is mid-pass.
-                    crate::app::Explorer::wake_windows(&ctx, std::time::Duration::ZERO);
                 })
                 .expect("spawn icon worker");
         }
@@ -612,21 +808,22 @@ impl IconCache {
         Self { ctx: ctx.clone(), queue, rx, slots: HashMap::new(), pending: HashSet::new(), frame: 0 }
     }
 
-    /// Call once at the top of every host frame.
-    pub fn begin_frame(&mut self) {
-        // Drop jobs that haven't started: whatever is still visible re-queues itself this frame.
-        {
-            let mut st = self.queue.state.lock().unwrap();
-            for j in st.jobs.drain(..) {
-                self.pending.remove(&j.key);
-            }
-        }
-
+    /// Drops unstarted jobs that were queued only by `owner` on its previous frame (whatever is
+    /// still visible re-queues itself this pass), then uploads finished icons.
+    pub fn begin_window(&mut self, owner: u64) {
+        self.drop_window(owner);
         self.pump();
     }
 
+    /// Drops unstarted jobs owned solely by a window that just closed.
+    pub fn drop_window(&mut self, owner: u64) {
+        let mut st = self.queue.state.lock().unwrap();
+        prune_owner(&mut st.fast, &mut self.pending, owner);
+        prune_owner(&mut st.slow, &mut self.pending, owner);
+    }
+
     /// Turns finished icons into textures, a few at a time. Cheap when nothing is waiting: every window pass
-    /// calls it (see `icons_pump`), so an icon shows as soon as its worker is done.
+    /// calls it (see `icons_begin_window` / `icons_pump`), so an icon shows as soon as its worker is done.
     pub fn pump(&mut self) {
         self.frame += 1;
         let mut retry_due = false;
@@ -637,20 +834,33 @@ impl IconCache {
                 break;
             };
             self.pending.remove(&d.key);
+            if d.img.is_none() {
+                if let Some(existing) = self.slots.get_mut(&d.key) {
+                    if existing.tex.is_some() {
+                        // Never overwrite a valid cached texture with a transient failure.
+                        existing.last_used = self.frame;
+                        continue;
+                    }
+                }
+            }
             let prev = self.slots.get(&d.key).map_or(0, |s| s.failed);
-            let (tex, failed) = match d.img {
-                Some(img) => (Some(self.ctx.load_texture(format!("icon:{}", d.key), img, egui::TextureOptions::LINEAR)), 0),
+            let (tex, failed, failed_path) = match d.img {
+                Some(img) => (
+                    Some(self.ctx.load_texture(format!("icon:{}", d.key), img, egui::TextureOptions::LINEAR)),
+                    0,
+                    None,
+                ),
                 None => {
                     let f = prev.saturating_add(1);
                     if f < MAX_RETRIES {
                         retry_due = true;
                     }
-                    (None, f)
+                    (None, f, d.tried_path)
                 }
             };
             self.slots.insert(
                 d.key,
-                Slot { tex, last_used: self.frame, failed, retry_at: Instant::now() + RETRY_DELAY },
+                Slot { tex, last_used: self.frame, failed, retry_at: Instant::now() + RETRY_DELAY, failed_path },
             );
         }
         if !drained {
@@ -662,19 +872,46 @@ impl IconCache {
     }
 
     fn evict(&mut self) {
-        if self.slots.len() > MAX_SLOTS {
-            let cutoff = self.frame.saturating_sub(KEEP_FRAMES);
-            self.slots.retain(|_, s| s.last_used >= cutoff); // dropping the handle frees the texture
+        if self.slots.len() <= MAX_SLOTS {
+            return;
+        }
+        // Shed a bounded LRU batch instead of dropping everything older than a short frame window,
+        // so scrolling through thousands of per-file icons (.exe/.lnk/...) during search never wipes
+        // out `<dir>`, `<file>`, Recycle Bin, or previously cached extension icons.
+        let need = (self.slots.len() - MAX_SLOTS) + EVICT_BATCH;
+        let mut candidates: Vec<(bool, u64, String)> = self
+            .slots
+            .iter()
+            .filter(|(k, s)| !is_pinned_key(k) && s.last_used < self.frame)
+            .map(|(k, s)| (is_ext_key(k), s.last_used, k.clone()))
+            .collect();
+        // Evict per-file/path keys (`false`) before shared extension keys (`true`), oldest first.
+        candidates.sort_unstable_by_key(|(is_ext, last_used, _)| (*is_ext, *last_used));
+        for (_, _, key) in candidates.into_iter().take(need) {
+            self.slots.remove(&key);
         }
     }
 
     /// The cached texture for `key`, or `None` while it is still being loaded on a worker (it is
     /// queued here) or if the platform has no icon for it.
-    pub fn get(&mut self, key: &str, path: &Path) -> Option<egui::TextureHandle> {
+    pub fn get(&mut self, key: &str, path: &Path, owner: u64) -> Option<egui::TextureHandle> {
         if let Some(slot) = self.slots.get_mut(key) {
             slot.last_used = self.frame;
-            if slot.tex.is_some() || slot.failed >= MAX_RETRIES || Instant::now() < slot.retry_at {
+            if slot.tex.is_some() {
                 return slot.tex.clone();
+            }
+            if slot.failed >= MAX_RETRIES {
+                // On platforms where a shared key falls back to a concrete path, don't let one
+                // broken/inaccessible search path permanently poison that key for healthy files.
+                let retry_other_path = is_shared_key(key)
+                    && !path.as_os_str().is_empty()
+                    && slot.failed_path.as_deref() != Some(path);
+                if !retry_other_path {
+                    return None;
+                }
+                slot.failed = 0;
+            } else if Instant::now() < slot.retry_at {
+                return None;
             }
             // failed earlier and a retry is due: fall through and queue it again (slot stays, so the counter survives)
         }
@@ -685,12 +922,30 @@ impl IconCache {
             } else if key == BIN_EMPTY || key == BIN_FULL {
                 Source::RecycleBin { full: key == BIN_FULL }
             } else if key == "<dir>" {
-                Source::GenericFolder
+                Source::GenericFolder { fallback_path: path.to_owned() }
+            } else if key == "<file>" {
+                Source::GenericFile { fallback_path: path.to_owned() }
+            } else if is_ext_key(key) {
+                Source::Extension { ext: key.to_owned(), fallback_path: path.to_owned() }
             } else {
                 Source::Path(path.to_owned())
             };
-            self.queue.state.lock().unwrap().jobs.push_back(Job { key: key.to_owned(), src });
-            self.queue.cv.notify_one();
+            let fast = src.is_fast();
+            let job = Job { key: key.to_owned(), src, owners: vec![owner] };
+            let mut st = self.queue.state.lock().unwrap();
+            if fast {
+                st.fast.push_back(job);
+            } else {
+                st.slow.push_back(job);
+            }
+            self.queue.cv.notify_all();
+        } else {
+            // Already queued (possibly by another window): record this window as an owner so the
+            // other window pruning its unstarted jobs won't cancel an icon we still need.
+            let mut st = self.queue.state.lock().unwrap();
+            if !attach_owner(&mut st.fast, key, owner) {
+                attach_owner(&mut st.slow, key, owner);
+            }
         }
         None
     }
@@ -713,17 +968,28 @@ pub fn icons_reset() {
     ICON_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
-pub fn icons_begin_frame(ctx: &egui::Context) {
-    ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).begin_frame());
-}
-
-/// Turns finished icons into textures. Called by every window pass; `icons_begin_frame` (once per host frame)
-/// also drops jobs that have not started.
-pub fn icons_pump(ctx: &egui::Context) {
+/// Starts a window's icon pass: prunes unstarted jobs that were queued only by `serial` in its
+/// previous frame (preventing search scrolling from flooding the queue with off-screen jobs) and
+/// uploads finished icons into textures.
+pub fn icons_begin_window(ctx: &egui::Context, serial: u64) {
     // Something may have been trashed or restored outside the app while it was in the background.
     if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
         refresh_recycle_bin_state(ctx);
     }
+    ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).begin_window(serial));
+}
+
+/// Removes unstarted icon jobs belonging solely to a closed window.
+pub fn icons_drop_window(serial: u64) {
+    ICON_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut() {
+            cache.drop_window(serial);
+        }
+    });
+}
+
+/// Turns finished icons into textures without pruning any window's queued jobs (called by the host frame).
+pub fn icons_pump(ctx: &egui::Context) {
     ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).pump());
 }
 
@@ -732,7 +998,8 @@ pub fn icons_pump(ctx: &egui::Context) {
 #[allow(clippy::too_many_arguments)]
 pub fn draw_path_icon(ui: &Ui, center: Pos2, size: f32, key: &str, path: &Path, fallback: &str, tint: Color32) {
     let ctx = ui.ctx().clone();
-    let tex = ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(&ctx)).get(key, path));
+    let owner = crate::app::current_window_serial();
+    let tex = ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(&ctx)).get(key, path, owner));
     match tex {
         Some(tex) => {
             let sized = egui::load::SizedTexture::new(tex.id(), vec2(size, size));
@@ -859,5 +1126,165 @@ pub fn icon_for_extension(ext: &str) -> &'static str {
         "txt" | "md" | "pdf" | "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "ods" | "csv" | "ppt" | "pptx" | "log" => "document",
         "exe" | "msi" | "dll" | "appx" | "lnk" | "com" | "scr" => "app",
         _ => "file",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cache() -> (IconCache, mpsc::Sender<Done>) {
+        let ctx = egui::Context::default();
+        let queue = Arc::new(Queue {
+            state: Mutex::new(QueueState {
+                fast: VecDeque::new(),
+                slow: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let (tx, rx) = mpsc::channel();
+        let cache = IconCache {
+            ctx,
+            queue,
+            rx,
+            slots: HashMap::new(),
+            pending: HashSet::new(),
+            frame: 0,
+        };
+        (cache, tx)
+    }
+
+    fn dummy_tex(ctx: &egui::Context, name: &str) -> egui::TextureHandle {
+        let img = egui::ColorImage::filled([2, 2], Color32::WHITE);
+        ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+    }
+
+    #[test]
+    fn eviction_preserves_pinned_and_shared_extension_keys() {
+        let (mut cache, _tx) = test_cache();
+        let make_slot = |ctx: &egui::Context, name: &str, last_used: u64| Slot {
+            tex: Some(dummy_tex(ctx, name)),
+            last_used,
+            failed: 0,
+            retry_at: Instant::now(),
+            failed_path: None,
+        };
+
+        for pinned in ["<dir>", "<file>", BIN_EMPTY, BIN_FULL] {
+            let s = make_slot(&cache.ctx, pinned, 1);
+            cache.slots.insert(pinned.to_owned(), s);
+        }
+        for ext in [".txt", ".png", ".rs"] {
+            let s = make_slot(&cache.ctx, ext, 1);
+            cache.slots.insert(ext.to_owned(), s);
+        }
+        // Flood with more than MAX_SLOTS unique per-file path keys (as during a large search).
+        let total_paths = MAX_SLOTS + 200;
+        for i in 0..total_paths {
+            let key = format!(r"C:\search\app_{i}.exe");
+            let s = make_slot(&cache.ctx, &key, 10 + i as u64);
+            cache.slots.insert(key, s);
+        }
+
+        // Advance well past the old 120-frame window and evict.
+        cache.frame = 5000;
+        cache.evict();
+
+        assert!(cache.slots.len() <= MAX_SLOTS);
+        for pinned in ["<dir>", "<file>", BIN_EMPTY, BIN_FULL] {
+            assert!(cache.slots.contains_key(pinned), "pinned key {pinned} must survive eviction");
+        }
+        for ext in [".txt", ".png", ".rs"] {
+            assert!(cache.slots.contains_key(ext), "shared ext key {ext} must outlive per-file keys");
+        }
+        assert!(
+            !cache.slots.contains_key(r"C:\search\app_0.exe"),
+            "oldest per-file key should be evicted first"
+        );
+        assert!(
+            cache.slots.contains_key(&format!(r"C:\search\app_{}.exe", total_paths - 1)),
+            "newest per-file key should remain cached"
+        );
+    }
+
+    #[test]
+    fn per_window_pruning_drops_only_unshared_jobs() {
+        let (mut cache, _tx) = test_cache();
+        assert!(cache.get(r"C:\a.exe", Path::new(r"C:\a.exe"), 1).is_none());
+        assert!(cache.get(r"C:\b.exe", Path::new(r"C:\b.exe"), 2).is_none());
+        assert!(cache.get(".txt", Path::new(r"C:\a.txt"), 1).is_none());
+        assert!(cache.get(".txt", Path::new(r"C:\b.txt"), 2).is_none());
+
+        cache.begin_window(1);
+        assert!(!cache.pending.contains(r"C:\a.exe"), "window-1-only job should be pruned");
+        assert!(cache.pending.contains(r"C:\b.exe"), "window-2-only job must stay");
+        assert!(cache.pending.contains(".txt"), "shared job still needed by window 2 must stay");
+
+        cache.drop_window(2);
+        assert!(!cache.pending.contains(r"C:\b.exe"));
+        assert!(!cache.pending.contains(".txt"));
+        let st = cache.queue.state.lock().unwrap();
+        assert!(st.fast.is_empty());
+        assert!(st.slow.is_empty());
+    }
+
+    #[test]
+    fn shared_key_is_not_poisoned_by_single_failed_path_and_valid_tex_is_kept() {
+        let (mut cache, tx) = test_cache();
+        cache.frame = 10;
+        cache.slots.insert(
+            ".txt".to_owned(),
+            Slot {
+                tex: None,
+                last_used: 10,
+                failed: MAX_RETRIES,
+                retry_at: Instant::now() + Duration::from_secs(60),
+                failed_path: Some(PathBuf::from(r"C:\broken\gone.txt")),
+            },
+        );
+
+        // Same broken path stays suppressed after MAX_RETRIES.
+        assert!(cache.get(".txt", Path::new(r"C:\broken\gone.txt"), 1).is_none());
+        assert!(!cache.pending.contains(".txt"));
+
+        // A different healthy path re-queues the shared key instead of staying stuck on fallback.
+        assert!(cache.get(".txt", Path::new(r"C:\healthy\readme.txt"), 1).is_none());
+        assert!(cache.pending.contains(".txt"));
+
+        // Once a valid texture is cached, a later `None` result must not overwrite it.
+        let valid = dummy_tex(&cache.ctx, "valid_txt");
+        cache.slots.insert(
+            ".txt".to_owned(),
+            Slot {
+                tex: Some(valid),
+                last_used: 10,
+                failed: 0,
+                retry_at: Instant::now(),
+                failed_path: None,
+            },
+        );
+        tx.send(Done { key: ".txt".to_owned(), img: None, tried_path: None }).unwrap();
+        cache.pump();
+        assert!(cache.slots.get(".txt").and_then(|s| s.tex.as_ref()).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_folder_and_extension_icons_load_without_filesystem() {
+        let _com = win_bin::ComGuard::init();
+        for (label, img) in [
+            ("folder", win_bin::stock_icon(win_bin::SIID_FOLDER)),
+            ("file.txt", win_bin::ext_icon("file.txt")),
+            ("generic file", win_bin::ext_icon("file")),
+            ("unknown ext", win_bin::ext_icon("file.nonexistent_xyz_ext_12345")),
+        ] {
+            let img = img.unwrap_or_else(|| panic!("expected Windows shell icon for {label}"));
+            assert!(img.width() > 0 && img.height() > 0, "empty dimensions for {label}");
+            assert!(
+                img.pixels.iter().any(|c| c.a() > 0),
+                "icon for {label} should have visible pixels"
+            );
+        }
     }
 }
