@@ -195,7 +195,7 @@ If you then wish to unpack it to access the files mentioned above, execute the f
 ```
 The mentioned files will then be in a folder called "squashfs-root". From there, follow typical instructions for the use of .desktop entries.
 
-If you can't see an AppImage in the newest release: Releases on Linux might be delayed, as I separately test the App on a Linux testing rig before publishing it.
+If you can't see an AppImage in the newest release: Releases on Linux might be delayed, as I separately test the App in a Linux testing environment before publishing it.
 
 #### Updating:
 To update FileFly, simply download the newest AppImage. This can be done from here, or by pressing the "check" button in the update section of FileFly's settings. If an update was found, FileFly will then offer you a "Download" button, which will download the newest AppImage release from this github page. If updating a proper installation using a .desktop file, replace all extracted files. It is generally not necessary to replace the .desktop file, as it simply needs to point to your executable binary's location. However, it doesn't harm the app to do so.
