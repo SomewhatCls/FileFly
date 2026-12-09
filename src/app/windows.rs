@@ -8,10 +8,11 @@
 //!
 //! Which repaint request reaches whom (`Context::request_repaint` called while a window is being drawn only
 //! repaints that window):
-//!  * what changes the list of windows, queued cross-window work and settings that rebuild windows need a host
-//!    frame: `wake_host`;
-//!  * background threads wake every window directly (`wake_windows`), and each window pass applies what they
-//!    reported (`pump_core`), so nothing waits for the hidden root's host frame;
+//!  * what changes the list of windows, queued cross-window work, incoming peer handovers (`host_waker`), and
+//!    settings that rebuild windows need a host frame: `wake_host`;
+//!  * background threads whose results only show in open windows wake every window directly (`wake_windows`),
+//!    and each window pass applies what they reported (`pump_core`), so nothing waits for the hidden root's
+//!    host frame;
 //!  * a window that changes what other windows show asks for them itself (`repaint_other_windows`).
 
 use crate::prelude::*;
@@ -369,6 +370,16 @@ impl Explorer {
         }
     }
 
+    /// Whether the hidden root host needs a full `ui` pass even when it and every window are hidden or
+    /// minimized: an incoming peer handover, queued cross-window work, a pending refresh, or a window not yet
+    /// declared to eframe.
+    pub(crate) fn needs_host_frame(&self) -> bool {
+        self.core.peers.has_inbox()
+            || !self.pending.is_empty()
+            || self.refresh_pending
+            || self.windows.iter().any(|w| !w.declared)
+    }
+
     /// One host frame: shared bookkeeping, then every window is declared. Called by the host app
     /// (`startup::Host`) with the root context and the shared handle the windows' passes lock.
     /// It runs when a worker woke the host (or `wake_host` asked), not for the input of a window.
@@ -401,7 +412,8 @@ impl Explorer {
         }
         self.sync_window_ids();
         // Declares the windows (a window that is no longer declared is closed). Each one paints itself.
-        for w in &self.windows {
+        for w in &mut self.windows {
+            w.declared = true;
             let (serial, vid, builder) = (w.serial, w.vid, w.builder.clone());
             let shared = Arc::clone(shared);
             ctx.show_viewport_deferred(vid, builder, move |ui, _class| {

@@ -6,8 +6,10 @@ use crate::prelude::*;
 /// It holds no window-bound value and outlives every window (`startup::run` re-creates the window around
 /// the same core, see `attach` / `detach`). Background threads wake the UI only through `waker`.
 pub(crate) struct Core {
-    /// Repaint hook for every background thread; points at `ui` while a window exists.
+    /// Repaint hook for background threads whose results show in open windows (wakes child windows).
     pub(crate) waker: Waker,
+    /// Repaint hook for background threads that can spawn or change windows (wakes the hidden root host).
+    pub(crate) host_waker: Waker,
     pub(crate) settings: Settings,
     pub(crate) next_tab_id: u64,
     /// The session cache for git repository checks.
@@ -98,6 +100,8 @@ pub(crate) struct Window {
     pub(crate) native: Option<NativeWindow>,
     /// Created this frame: it still has to come to the front.
     pub(crate) fresh: bool,
+    /// True once `host_frame` has declared this window's viewport to eframe.
+    pub(crate) declared: bool,
     /// The shared egui context (every window draws into the same one). Threads must use `Core::waker`.
     pub(crate) ui: egui::Context,
     /// Debounce of live listing refreshes and of folder-size rescans caused by file changes.
@@ -211,6 +215,7 @@ impl Window {
             builder,
             native: None,
             fresh: true,
+            declared: false,
             ui,
             list_debounce: Debounce::default(),
             size_debounce: Debounce::default(),
@@ -314,6 +319,7 @@ impl Explorer {
     /// leave the saved session alone. `pos` (`--pos`) overrides the first window's saved position.
     pub(crate) fn new(open_dir: Option<PathBuf>, pos: Option<[f32; 2]>, icon: Arc<egui::IconData>) -> Self {
         let waker = Waker::default();
+        let host_waker = Waker::default();
         let mut settings = load_settings();
         settings.session_readonly = open_dir.is_some();
         let git_activated = settings.git_activated;
@@ -364,6 +370,7 @@ impl Explorer {
 
         let core = Core {
             waker: waker.clone(),
+            host_waker: host_waker.clone(),
             settings,
             next_tab_id: 2,
             drives: Vec::new(),
@@ -400,7 +407,7 @@ impl Explorer {
             index_sig: None,
             reindex_force: false,
             reindex_wanted: false,
-            peers: Peers::new(waker.clone(), &app_dir()),
+            peers: Peers::new(host_waker, &app_dir()),
             transparency: system_transparency(),
             refresh_ui: false,
             update: UpdateState::Idle,
@@ -475,6 +482,13 @@ impl Explorer {
                 d
             };
             Explorer::wake_windows(&repaint, d);
+        });
+        // Incoming peer handovers can open new windows and must wake the hidden root host directly:
+        // when every existing window is minimized, eframe skips deferred child viewport callbacks, so
+        // waking only child windows would leave new-window requests stuck until a window is restored.
+        let repaint_host = ui.clone();
+        self.core.host_waker.set(move |d| {
+            repaint_host.request_repaint_after_for(d, egui::ViewportId::ROOT);
         });
         self.ctx = ui.clone();
         for w in self.windows.iter_mut().chain(std::iter::once(&mut self.win)) {
