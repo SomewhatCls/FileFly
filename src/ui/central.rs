@@ -53,36 +53,19 @@ pub(crate) fn tab_body(
             *view_dirty = false;
         }
         let searching = !search.trim().is_empty();
-        let inner = rect.shrink2(vec2(m.pad * 0.5, 0.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .id_salt(("tab_body", tab_id))
-                .max_rect(inner),
-            |ui| {
-                trash_table_ui(ui, m, pal, tr, tab_id, notice, searching, busy, actions);
-            },
-        );
+        table_pane(ui, rect, m, tab_id, |ui, hit| {
+            trash_table_ui(ui, m, pal, tr, tab_id, notice, searching, hit, busy, actions);
+        });
         return;
     }
     if tab.view_dirty {
         rebuild_view(tab);
     }
-    // A little breathing room left and right of the list.
-    let gutter = m.pad;
-    let inner = Rect::from_min_max(
-        pos2(rect.left() + gutter, rect.top()),
-        pos2(rect.right() - gutter, rect.bottom()),
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .id_salt(("tab_body", tab_id))
-            .max_rect(inner),
-        |ui| {
-            table_ui(
-                ui, m, pal, tab, cols, cut, can_paste, has_peazip, rect, TableMode::Explorer, actions, has_scanner, locked,
-            );
-        },
-    );
+    table_pane(ui, rect, m, tab_id, |ui, hit| {
+        table_ui(
+            ui, m, pal, tab, cols, cut, can_paste, has_peazip, hit, TableMode::Explorer, actions, has_scanner, locked,
+        );
+    });
 }
 
 /// Lays the tile tree out inside `rect`, handling the draggable dividers on the way.
