@@ -80,7 +80,10 @@ impl Explorer {
                     pos2(full.left() + left_gap + wing, full.bottom() - m.tab_h),
                     pos2(caption.left(), full.bottom()),
                 );
+                let hover_bg_idx = ui.painter().add(egui::Shape::Noop);
                 let mut wings: Vec<(Rect, f32)> = Vec::new();
+                let mut active_tab_geom: Option<(Rect, f32)> = None;
+                let mut hovered_tabs: Vec<(usize, Rect)> = Vec::new();
                 let mut scroll_rect = tabs_rect;
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -206,6 +209,7 @@ impl Explorer {
                                 wings.push((rect, k));
                             }
                             if is_active {
+                                active_tab_geom = Some((rect, k));
                                 ui.painter().rect_filled(
                                     rect,
                                     CornerRadius {
@@ -215,18 +219,6 @@ impl Explorer {
                                         se: 0,
                                     },
                                     pal.layer,
-                                );
-                            } else {
-                                // Resting tabs get a very faint plate; hovering strengthens it.
-                                let c = if resp.hovered() || dragging == Some(*id) {
-                                    pal.subtle_pressed
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                ui.painter().rect_filled(
-                                    rect.shrink2(vec2(0.0, m.accessibility_scale * 3.0)),
-                                    CornerRadius::same(m.radius),
-                                    c,
                                 );
                             }
                             if !is_active && vis.contains(id) {
@@ -250,6 +242,9 @@ impl Explorer {
                                 Id::unique(("tab_close", *id)),
                                 Sense::click(),
                             );
+                            if !is_active && (resp.hovered() || close.hovered() || dragging == Some(*id)) {
+                                hovered_tabs.push((i, rect));
+                            }
                             // Only show close button if tab is almost fully grown.
                             let show_close = (is_active || resp.hovered() || close.hovered()) && grow[i] > 0.95;
                             let center = pos2(rect.left() + m.pad + m.small_icon / 2.0, rect.center().y);
@@ -363,6 +358,89 @@ impl Explorer {
                         }
                     },
                 );
+
+                // Hovered inactive tabs get the same rounded-top + winged silhouette as the active
+                // tab, truncated along any neighbouring active tab's edge and wing so transparent
+                // fills never overlap and double-blend.
+                if !hovered_tabs.is_empty() {
+                    let mut hover_shapes: Vec<egui::Shape> = Vec::with_capacity(hovered_tabs.len());
+                    for (i, rect) in hovered_tabs {
+                        if rect.width() < 1.0
+                            || rect.right() <= scroll_rect.left()
+                            || rect.left() >= scroll_rect.right()
+                        {
+                            continue;
+                        }
+                        let clipped_left = rect.left() < scroll_rect.left() - 0.5;
+                        let clipped_right = rect.right() > scroll_rect.right() + 0.5;
+                        let clip_x = (
+                            if clipped_left { scroll_rect.left() } else { f32::NEG_INFINITY },
+                            if clipped_right { scroll_rect.right() } else { f32::INFINITY },
+                        );
+                        // When tab 0 is inactive without left drag space, the nav band below has a
+                        // rounded top-left corner starting at tab 0's left edge; omit the left wing
+                        // so it does not overhang empty transparent space.
+                        let first_left_wing = if i == 0
+                            && !self.core.settings.left_drag_space
+                            && pal.transparency != TransparencyEffect::None
+                        {
+                            wing * self.win.first_anim
+                        } else {
+                            wing
+                        };
+                        let left_wing = if clipped_left { 0.0 } else { first_left_wing };
+                        let right_wing = if clipped_right { 0.0 } else { wing };
+
+                        let mut left_blocker: Option<TabNeighbor> = None;
+                        let mut right_blocker: Option<TabNeighbor> = None;
+                        for &(obs_rect, obs_k) in active_tab_geom.iter().chain(wings.iter()) {
+                            if obs_rect.right() <= rect.left() + 0.5 {
+                                let obs_wing = if obs_rect.right() <= scroll_rect.right() + 0.5 {
+                                    wing * obs_k
+                                } else {
+                                    0.0
+                                };
+                                let cand = TabNeighbor {
+                                    edge_x: obs_rect.right(),
+                                    wing_r: if obs_wing >= 0.5 { obs_wing } else { 0.0 },
+                                };
+                                if left_blocker.is_none_or(|b| cand.edge_x + cand.wing_r > b.edge_x + b.wing_r) {
+                                    left_blocker = Some(cand);
+                                }
+                            } else if obs_rect.left() >= rect.right() - 0.5 {
+                                let obs_wing = if obs_rect.left() >= scroll_rect.left() - 0.5 {
+                                    wing * obs_k
+                                } else {
+                                    0.0
+                                };
+                                let cand = TabNeighbor {
+                                    edge_x: obs_rect.left(),
+                                    wing_r: if obs_wing >= 0.5 { obs_wing } else { 0.0 },
+                                };
+                                if right_blocker.is_none_or(|b| cand.edge_x - cand.wing_r < b.edge_x - b.wing_r) {
+                                    right_blocker = Some(cand);
+                                }
+                            }
+                        }
+
+                        let mesh = inactive_tab_mesh(
+                            rect,
+                            r_tab as f32,
+                            left_wing,
+                            right_wing,
+                            left_blocker,
+                            right_blocker,
+                            clip_x,
+                            pal.subtle_pressed,
+                        );
+                        if !mesh.is_empty() {
+                            hover_shapes.push(egui::Shape::mesh(mesh));
+                        }
+                    }
+                    if !hover_shapes.is_empty() {
+                        ui.painter().set(hover_bg_idx, egui::Shape::Vec(hover_shapes));
+                    }
+                }
 
                 // Concave "wings" blend the selected tab into the band below it.
                 // A tab cut off by the edge of the scrolled strip gets no wing on that side.
