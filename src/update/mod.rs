@@ -1,7 +1,10 @@
 //! Application update checking/installing and "What's new" release notes.
 //!
 //! Two mutually exclusive updater backends exist behind Cargo features:
-//! - `github-updater` (default): checks GitHub Releases and opens the installer link.
+//! - `github-updater` (default): checks GitHub Releases (filtering by platform/arch asset so
+//!   staggered or skipped Linux builds never cause false prompts) and performs live in-app
+//!   patching on Windows Inno Setup installs and writable Linux AppImages, falling back to
+//!   browser download otherwise.
 //! - `msstore-updater` (Windows packaged build): uses `Windows.Services.Store.StoreContext`
 //!   with a native in-app download/install flow and Restart Manager relaunch.
 //!
@@ -14,6 +17,11 @@ compile_error!("Features `github-updater` and `msstore-updater` are mutually exc
 mod github;
 #[cfg(all(windows, feature = "msstore-updater"))]
 mod msstore;
+
+#[cfg(feature = "github-updater")]
+pub(crate) use github::{PreparedPatch, sweep_old_update_files};
+#[cfg(not(feature = "github-updater"))]
+pub(crate) fn sweep_old_update_files() {}
 
 #[cfg(all(windows, feature = "msstore-updater"))]
 pub(crate) use msstore::StorePendingUpdates;
@@ -32,8 +40,17 @@ pub(crate) enum UpdateInfo {
     #[cfg(feature = "github-updater")]
     GitHub {
         version: String,
-        /// The installer asset if the release has one, otherwise the release page.
+        /// The installer/AppImage asset if the release has one, otherwise the release page.
         url: String,
+        /// Matched asset filename, when downloading a direct release asset.
+        asset_name: Option<String>,
+        /// Asset byte size reported by GitHub metadata.
+        asset_size: u64,
+        /// Expected SHA-256 hex digest from GitHub asset metadata, if available.
+        sha256: Option<String>,
+        /// True when this installation can self-patch in-app (Windows Inno install, writable
+        /// Linux AppImage, or debug simulator); false falls back to opening `url` in the browser.
+        can_patch: bool,
     },
     #[cfg(all(windows, feature = "msstore-updater"))]
     Store {
@@ -42,20 +59,20 @@ pub(crate) enum UpdateInfo {
     },
 }
 
-#[cfg(all(windows, feature = "msstore-updater"))]
+#[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdatePhase {
     /// Cancelling active file operations and persisting settings/index before hand-off.
     Preparing,
-    /// Waiting for OS consent / queuing the download.
+    /// Waiting for OS consent / connecting to start the download.
     Pending,
-    /// Downloading the updated package.
+    /// Downloading the updated package or installer.
     Downloading,
-    /// Installing the update (the OS will close and restart FileFly shortly).
+    /// Applying the update (FileFly will close and restart shortly).
     Deploying,
 }
 
-#[cfg(all(windows, feature = "msstore-updater"))]
+#[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UpdateProgress {
     pub(crate) phase: UpdatePhase,
@@ -65,7 +82,7 @@ pub(crate) struct UpdateProgress {
     pub(crate) total_bytes: u64,
 }
 
-#[cfg(all(windows, feature = "msstore-updater"))]
+#[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
 impl UpdateProgress {
     pub(crate) fn preparing() -> Self {
         Self {
@@ -86,10 +103,11 @@ impl UpdateProgress {
     }
 }
 
-#[cfg(all(windows, feature = "msstore-updater"))]
+#[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateInstallOutcome {
     Completed,
+    #[allow(dead_code)]
     Canceled,
 }
 
@@ -100,16 +118,16 @@ pub(crate) enum UpdateState {
     UpToDate,
     Available(UpdateInfo),
     /// User clicked Update; showing the warning dialog before cancelling file ops & installing.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     ConfirmInstall(UpdateInfo),
     /// Actively preparing, downloading, or deploying the update until restart.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     Updating {
         info: UpdateInfo,
         progress: UpdateProgress,
     },
-    /// The native installer failed after the user confirmed; shown in a modal with Retry / Close.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    /// The updater failed after the user confirmed; shown in a modal with Retry / Close.
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     InstallFailed {
         info: UpdateInfo,
         error: String,
@@ -130,6 +148,12 @@ pub(super) struct Release {
     pub(super) tag_name: String,
     #[allow(dead_code)]
     pub(super) html_url: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) draft: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) prerelease: bool,
     #[allow(dead_code)]
     pub(super) assets: Vec<Asset>,
     /// The release description (the changelog).
@@ -142,6 +166,13 @@ pub(super) struct Asset {
     pub(super) name: String,
     #[allow(dead_code)]
     pub(super) browser_download_url: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) size: u64,
+    /// GitHub Releases API digest (e.g. `"sha256:..."`), if present.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) digest: Option<String>,
 }
 
 /// Why a release lookup failed. Callers decide what to do from the variant, never from the message text.
@@ -213,7 +244,7 @@ impl UpdateState {
     /// True while an update confirmation, installation overlay, or install error modal is open
     /// and should block background shortcuts and stale check results.
     pub(crate) fn is_blocking(&self) -> bool {
-        #[cfg(all(windows, feature = "msstore-updater"))]
+        #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
         {
             matches!(
                 self,
@@ -222,13 +253,13 @@ impl UpdateState {
                     | UpdateState::InstallFailed { .. }
             )
         }
-        #[cfg(not(all(windows, feature = "msstore-updater")))]
+        #[cfg(not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))))]
         {
             false
         }
     }
 
-    /// Applies a completed update-check result and returns an optional tab notice to display.
+    /// Applies a completed update-check result and returns an optional banner notice to display.
     /// Offline/network errors and up-to-date checks never produce a banner.
     pub(crate) fn apply_check_result(
         &mut self,
@@ -242,10 +273,13 @@ impl UpdateState {
         let notice = if let (true, Ok(Some(info))) = (announce, &result) {
             #[cfg(feature = "github-updater")]
             {
-                let UpdateInfo::GitHub { version, .. } = info;
+                let UpdateInfo::GitHub {
+                    version, can_patch, ..
+                } = info;
+                let button = if *can_patch { "Update" } else { "Download" };
                 Some(
                     Notice::info(format!("Version {version} is available!"))
-                        .with_button("Download", Action::ApplyUpdate),
+                        .with_button(button, Action::ApplyUpdate),
                 )
             }
             #[cfg(all(windows, feature = "msstore-updater"))]
@@ -272,21 +306,21 @@ impl UpdateState {
         notice
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn begin_confirm(&mut self) {
         if let UpdateState::Available(info) = self.clone() {
             *self = UpdateState::ConfirmInstall(info);
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn cancel_confirm(&mut self) {
         if let UpdateState::ConfirmInstall(info) = self.clone() {
             *self = UpdateState::Available(info);
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn begin_preparing(&mut self) -> bool {
         let info = match self.clone() {
             UpdateState::ConfirmInstall(info) | UpdateState::InstallFailed { info, .. } => info,
@@ -299,7 +333,7 @@ impl UpdateState {
         true
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn mark_pending(&mut self) -> Option<UpdateInfo> {
         match self {
             UpdateState::Updating { info, progress } => {
@@ -310,14 +344,14 @@ impl UpdateState {
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn set_progress(&mut self, next: UpdateProgress) {
         if let UpdateState::Updating { progress, .. } = self {
             *progress = next;
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn finish_install(
         &mut self,
         result: Result<UpdateInstallOutcome, String>,
@@ -344,7 +378,7 @@ impl UpdateState {
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn dismiss_install_error(&mut self) {
         if let UpdateState::InstallFailed { info, .. } = self.clone() {
             *self = UpdateState::Available(info);
@@ -441,16 +475,23 @@ impl Explorer {
     }
 
     /// Starts the update action for whichever backend is active:
-    /// opens the download URL for GitHub, or opens the confirmation warning modal for packaged installs.
+    /// opens the confirmation warning modal for live-patchable builds, or opens the GitHub
+    /// download URL in the browser when in-app patching isn't available.
     pub(crate) fn apply_update(&mut self) {
         #[cfg(feature = "github-updater")]
         {
-            let UpdateState::Available(UpdateInfo::GitHub { url, .. }) = self.core.update.clone() else {
+            let UpdateState::Available(UpdateInfo::GitHub { url, can_patch, .. }) =
+                self.core.update.clone()
+            else {
                 return;
             };
-            self.core.update_banner = None;
-            self.core.waker.wake();
-            github::open_download(self, &url);
+            if can_patch {
+                self.core.update.begin_confirm();
+            } else {
+                self.core.update_banner = None;
+                self.core.waker.wake();
+                github::open_download(self, &url);
+            }
         }
         #[cfg(all(windows, feature = "msstore-updater"))]
         {
@@ -461,7 +502,7 @@ impl Explorer {
     /// User confirmed the warning dialog (or clicked Retry after an install failure).
     /// Cancels all running file operations, waits for temporary files to clean up off the UI
     /// thread, and then hands off to `update_prepared` on the UI thread.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn confirm_update_install(&mut self) {
         if !self.core.update.begin_preparing() {
             return;
@@ -469,7 +510,7 @@ impl Explorer {
         self.core.update_banner = None;
         // Repaint any other open FileFly windows immediately so their blocking overlay appears too.
         self.core.waker.wake();
-        // Cancel every ongoing file operation cleanly before the OS terminates the app to patch it.
+        // Cancel every ongoing file operation cleanly before FileFly closes to patch itself.
         for op in &self.core.ops {
             op.progress.cancel.store(true, AO::Relaxed);
         }
@@ -482,21 +523,20 @@ impl Explorer {
     }
 
     /// User dismissed or cancelled the confirmation warning dialog.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn cancel_update_confirm(&mut self) {
         self.core.update.cancel_confirm();
     }
 
     /// Called on the UI thread after cancelled file operations have finished cleaning up their
-    /// temp items. Persists settings/index, registers Restart Manager, and queries fresh Store
-    /// update handles before invoking the native installer.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    /// temp items. Persists settings/index and kicks off the active updater backend.
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn update_prepared(&mut self) {
         let Some(info) = self.core.update.mark_pending() else {
             return;
         };
 
-        // Persist session, settings, and folder-size index so a sudden OS restart loses nothing.
+        // Persist session, settings, and folder-size index so a sudden restart loses nothing.
         if self.owns_session() && !self.win.session_ended && !self.core.settings.session_readonly {
             self.core.settings.session = self.session_snapshot();
         }
@@ -505,17 +545,89 @@ impl Explorer {
             ix.save_if_dirty(true);
         }
 
-        let Some(hwnd) = self.live_hwnd() else {
-            self.core.update = UpdateState::InstallFailed {
-                info,
-                error: "Application window is no longer available.".to_owned(),
-            };
-            return;
-        };
+        #[cfg(feature = "github-updater")]
+        {
+            let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
+            github::start_patch(info, tx, ui);
+        }
 
-        msstore::register_app_restart();
-        let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
-        msstore::start_prepare_install(hwnd, tx, ui);
+        #[cfg(all(windows, feature = "msstore-updater"))]
+        {
+            let Some(hwnd) = self.live_hwnd() else {
+                self.core.update = UpdateState::InstallFailed {
+                    info,
+                    error: "Application window is no longer available.".to_owned(),
+                };
+                return;
+            };
+
+            msstore::register_app_restart();
+            let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
+            msstore::start_prepare_install(hwnd, tx, ui);
+        }
+    }
+
+    /// GitHub patch artifact was downloaded, verified, and staged; launch the installer or
+    /// relaunch the updated AppImage and exit cleanly.
+    #[cfg(feature = "github-updater")]
+    pub(crate) fn github_patch_ready(&mut self, result: Result<PreparedPatch, String>) {
+        if !matches!(self.core.update, UpdateState::Updating { .. }) {
+            return;
+        }
+        match result {
+            Err(error) => {
+                self.update_install_finished(Err(error));
+            }
+            #[cfg(debug_assertions)]
+            Ok(PreparedPatch::MockCompleted) => {
+                self.update_install_finished(Ok(UpdateInstallOutcome::Completed));
+            }
+            #[cfg(target_os = "windows")]
+            Ok(PreparedPatch::WindowsInstaller(path)) => {
+                // Persist latest session/settings right before handing off to Inno Setup.
+                if self.owns_session()
+                    && !self.win.session_ended
+                    && !self.core.settings.session_readonly
+                {
+                    self.core.settings.session = self.session_snapshot();
+                }
+                save_settings(&self.core.settings);
+
+                // Spawn the silent installer BEFORE tearing down this process so if spawning
+                // fails (e.g. AV block), FileFly stays alive and shows the retry dialog.
+                if let Err(error) = github::launch_windows_installer(&path) {
+                    self.update_install_finished(Err(error));
+                    return;
+                }
+                for w in self.each_window() {
+                    if let Some(n) = &w.native {
+                        hide_window(n);
+                    }
+                }
+                self.shutdown();
+                terminate_now();
+            }
+            #[cfg(target_os = "linux")]
+            Ok(PreparedPatch::LinuxAppImage(path)) => {
+                if self.owns_session()
+                    && !self.win.session_ended
+                    && !self.core.settings.session_readonly
+                {
+                    self.core.settings.session = self.session_snapshot();
+                }
+                for w in self.each_window() {
+                    if let Some(n) = &w.native {
+                        hide_window(n);
+                    }
+                }
+                // Release peer registration & flush everything before exec() replaces this process.
+                self.shutdown();
+                if let Err(_e) = github::exec_linux_appimage(&path) {
+                    // The AppImage on disk is already atomically updated; inform the user if exec failed.
+                    self.update_install_finished(Ok(UpdateInstallOutcome::Completed));
+                }
+            }
+        }
     }
 
     /// Fresh Store update handles arrived on the UI thread; launch the native download & install.
@@ -547,13 +659,14 @@ impl Explorer {
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn update_progress(&mut self, next: UpdateProgress) {
         self.core.update.set_progress(next);
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn update_install_finished(&mut self, result: Result<UpdateInstallOutcome, String>) {
+        #[cfg(all(windows, feature = "msstore-updater"))]
         msstore::unregister_app_restart();
         if let Some(notice) = self.core.update.finish_install(result) {
             self.core.update_banner = Some(notice);
@@ -561,7 +674,7 @@ impl Explorer {
         }
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn dismiss_install_error(&mut self) {
         self.core.update.dismiss_install_error();
     }
@@ -585,24 +698,39 @@ mod tests {
 
     #[cfg(feature = "github-updater")]
     #[test]
-    fn github_available_update_announces_only_when_requested() {
-        let info = UpdateInfo::GitHub {
+    fn github_available_update_announces_with_matching_button_label() {
+        let patchable = UpdateInfo::GitHub {
             version: "9.9.9".to_owned(),
-            url: "https://example.invalid/installer.exe".to_owned(),
+            url: "https://github.com/SomewhatCls/FileFly/releases/download/v9.9.9/FileFlyInstaller.exe".to_owned(),
+            asset_name: Some("FileFlyInstaller.exe".to_owned()),
+            asset_size: 1000,
+            sha256: None,
+            can_patch: true,
+        };
+        let fallback = UpdateInfo::GitHub {
+            version: "9.9.9".to_owned(),
+            url: "https://github.com/SomewhatCls/FileFly/releases/download/v9.9.9/FileFlyInstaller.exe".to_owned(),
+            asset_name: Some("FileFlyInstaller.exe".to_owned()),
+            asset_size: 1000,
+            sha256: None,
+            can_patch: false,
         };
 
         let mut state = UpdateState::Checking;
-        let notice = state.apply_check_result(false, Ok(Some(info.clone())));
-        assert!(notice.is_none());
-        assert_eq!(state, UpdateState::Available(info.clone()));
+        assert!(state.apply_check_result(false, Ok(Some(patchable.clone()))).is_none());
+        assert_eq!(state, UpdateState::Available(patchable.clone()));
 
-        let notice = state.apply_check_result(true, Ok(Some(info.clone())));
-        let notice = notice.expect("startup check with update should show banner");
+        let notice = state
+            .apply_check_result(true, Ok(Some(patchable)))
+            .expect("startup check with patchable update should show banner");
         assert_eq!(notice.kind, NoticeKind::Info);
         assert!(notice.text.contains("9.9.9"));
-        let btn = notice.button.expect("banner should have Download button");
-        assert_eq!(btn.label, "Download");
-        assert!(matches!(btn.action, Action::ApplyUpdate));
+        assert_eq!(notice.button.expect("button").label, "Update");
+
+        let notice = state
+            .apply_check_result(true, Ok(Some(fallback)))
+            .expect("startup check with fallback update should show banner");
+        assert_eq!(notice.button.expect("button").label, "Download");
     }
 
     #[cfg(all(windows, feature = "msstore-updater"))]
@@ -623,10 +751,29 @@ mod tests {
         assert_eq!(state, UpdateState::Available(info));
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
+    fn sample_update_info() -> UpdateInfo {
+        #[cfg(feature = "github-updater")]
+        {
+            UpdateInfo::GitHub {
+                version: "9.9.9".to_owned(),
+                url: "https://github.com/SomewhatCls/FileFly/releases/download/v9.9.9/FileFlyInstaller.exe".to_owned(),
+                asset_name: Some("FileFlyInstaller.exe".to_owned()),
+                asset_size: 1000,
+                sha256: None,
+                can_patch: true,
+            }
+        }
+        #[cfg(all(windows, feature = "msstore-updater"))]
+        {
+            UpdateInfo::Store { mandatory: false }
+        }
+    }
+
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     #[test]
-    fn msstore_confirm_cancel_and_stale_check_blocking() {
-        let info = UpdateInfo::Store { mandatory: false };
+    fn confirm_cancel_and_stale_check_blocking() {
+        let info = sample_update_info();
         let mut state = UpdateState::Available(info.clone());
         assert!(!state.is_blocking());
 
@@ -644,10 +791,10 @@ mod tests {
         assert!(!state.is_blocking());
     }
 
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     #[test]
-    fn msstore_install_progress_cancel_fail_retry_and_complete() {
-        let info = UpdateInfo::Store { mandatory: false };
+    fn install_progress_cancel_fail_retry_and_complete() {
+        let info = sample_update_info();
         let mut state = UpdateState::Available(info.clone());
 
         // Progress outside Updating is ignored.
@@ -689,24 +836,22 @@ mod tests {
         assert_eq!(state, UpdateState::Available(info.clone()));
         assert!(!state.is_blocking());
 
-        // Fail -> InstallFailed -> Retry -> Completed.
+        // Fail -> InstallFailed -> Dismiss -> Available.
         state.begin_confirm();
         assert!(state.begin_preparing());
-        assert!(state.finish_install(Err("low battery".to_owned())).is_none());
+        assert!(state.finish_install(Err("integrity failed".to_owned())).is_none());
         assert!(state.is_blocking());
         assert_eq!(
             state,
             UpdateState::InstallFailed {
                 info: info.clone(),
-                error: "low battery".to_owned(),
+                error: "integrity failed".to_owned(),
             }
         );
-
-        // Dismiss returns to Available.
         state.dismiss_install_error();
         assert_eq!(state, UpdateState::Available(info.clone()));
 
-        // Fail again and retry directly from InstallFailed.
+        // Fail again and retry directly from InstallFailed -> Completed.
         state.begin_confirm();
         assert!(state.begin_preparing());
         state.finish_install(Err("network dropped".to_owned()));

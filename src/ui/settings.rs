@@ -732,19 +732,32 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
         #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
         {
             #[cfg(feature = "github-updater")]
-            let (launch_hint, idle_hint, available_hint, action_label) = (
+            let (launch_hint, idle_hint) = (
                 "If active, the app will contact GitHub on launch to check for the newest release. If an update was found, it is shown as a notification.",
-                "Checks the github releases for whether the latest version is installed.",
-                "You can update to a newer version, click the Download button to start.",
-                "Download",
+                "Checks GitHub Releases for whether the latest version is installed.",
             );
             #[cfg(all(windows, feature = "msstore-updater"))]
-            let (launch_hint, idle_hint, available_hint, action_label) = (
+            let (launch_hint, idle_hint) = (
                 "If active, the app will check for updates on launch. If an update was found, it is shown as a notification.",
                 "Checks whether the latest version is installed.",
-                "You can update to a newer version, click the Update button to start.",
-                "Update",
             );
+
+            let available_copy = |info: &UpdateInfo| -> (&'static str, &'static str) {
+                #[cfg(feature = "github-updater")]
+                {
+                    let UpdateInfo::GitHub { can_patch, .. } = info;
+                    if *can_patch {
+                        ("You can update to a newer version, click the Update button to start.", "Update")
+                    } else {
+                        ("You can update to a newer version, click the Download button to start.", "Download")
+                    }
+                }
+                #[cfg(all(windows, feature = "msstore-updater"))]
+                {
+                    let UpdateInfo::Store { .. } = info;
+                    ("You can update to a newer version, click the Update button to start.", "Update")
+                }
+            };
 
             fl_divider(ui, m, pal);
             fl_row(
@@ -760,19 +773,18 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
                 UpdateState::Idle => (idle_hint.to_owned(), "Check"),
                 UpdateState::Checking => ("Checking…".to_owned(), "Check"),
                 UpdateState::UpToDate => ("You are up-to-date.".to_owned(), "Check"),
-                UpdateState::Available(_) => (available_hint.to_owned(), action_label),
-                #[cfg(all(windows, feature = "msstore-updater"))]
-                UpdateState::ConfirmInstall(_) => (available_hint.to_owned(), action_label),
-                #[cfg(all(windows, feature = "msstore-updater"))]
+                UpdateState::Available(info) | UpdateState::ConfirmInstall(info) => {
+                    let (h, l) = available_copy(info);
+                    (h.to_owned(), l)
+                }
                 UpdateState::Updating { .. } => ("Updating…".to_owned(), "Updating…"),
-                #[cfg(all(windows, feature = "msstore-updater"))]
-                UpdateState::InstallFailed { error, .. } => {
-                    (format!("Couldn't install update: {error}"), action_label)
+                UpdateState::InstallFailed { info, error } => {
+                    let (_, l) = available_copy(info);
+                    (format!("Couldn't install update: {error}"), l)
                 }
                 UpdateState::Failed(e) => (format!("Couldn't check for updates: {e}."), "Check"),
             };
             let available = matches!(sp.update, UpdateState::Available(_));
-            #[cfg(all(windows, feature = "msstore-updater"))]
             let busy = matches!(
                 sp.update,
                 UpdateState::Checking
@@ -780,8 +792,6 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
                     | UpdateState::Updating { .. }
                     | UpdateState::InstallFailed { .. }
             );
-            #[cfg(not(all(windows, feature = "msstore-updater")))]
-            let busy = matches!(sp.update, UpdateState::Checking);
 
             fl_row(ui, m, pal, "Check for updates", Some(&hint), |ui| {
                 let clicked = ui

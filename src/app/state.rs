@@ -349,9 +349,11 @@ impl Explorer {
         };
         trash_bin::set_index_enabled(indexer.is_some());
         std::thread::spawn(|| {
-            // Leftovers of a crashed run: unpacked zips, and half-finished copy/move/zip temp items.
+            // Leftovers of a crashed run: unpacked zips, half-finished copy/move/zip temp items,
+            // and previously downloaded update installers / interrupted update temp files.
             sweep_old_archive_caches();
             sweep_leftover_temps();
+            sweep_old_update_files();
         });
 
         let start = open_dir

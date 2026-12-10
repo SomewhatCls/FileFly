@@ -753,7 +753,7 @@ pub(crate) fn dialog_shell_with_footer<'a>(
 }
 
 /// Non-dismissible Fluent modal dialog with dimmed scrim (no close button, ignores Esc / outside clicks).
-#[cfg(all(windows, feature = "msstore-updater"))]
+#[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
 pub(crate) fn dialog_shell_blocking(
     ui: &mut Ui,
     m: &Metrics,

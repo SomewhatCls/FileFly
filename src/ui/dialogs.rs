@@ -94,8 +94,8 @@ impl Explorer {
         }
     }
 
-    /// Confirmation warning, blocking progress overlay, and error modal for the native updater.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    /// Confirmation warning, blocking progress overlay, and error modal for in-app updates.
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     pub(crate) fn ui_update(&mut self, ui: &mut Ui) {
         let (m, pal) = (self.win.m, self.win.pal);
         let scrim_radius = window_corner_radius(ui.ctx(), self.win.use_custom_window_frame);
@@ -165,8 +165,15 @@ impl Explorer {
                         "Stopping ongoing operations and saving your session…".to_owned()
                     }
                     UpdatePhase::Pending => {
-                        "Approve the system prompt if asked. FileFly will restart automatically once complete."
-                            .to_owned()
+                        #[cfg(all(windows, feature = "msstore-updater"))]
+                        {
+                            "Approve the system prompt if asked. FileFly will restart automatically once complete."
+                                .to_owned()
+                        }
+                        #[cfg(not(all(windows, feature = "msstore-updater")))]
+                        {
+                            "Connecting to download the latest version…".to_owned()
+                        }
                     }
                     UpdatePhase::Downloading => {
                         if progress.total_bytes > 0 {
@@ -212,7 +219,7 @@ impl Explorer {
                         ui.label(RichText::new(detail).size(m.font * 0.92).color(pal.text_secondary));
                     },
                 );
-                // Keep the indeterminate progress bar animating smoothly until completion or OS restart.
+                // Keep the indeterminate progress bar animating smoothly until completion or restart.
                 if progress.progress.is_none() {
                     ui.ctx().request_repaint();
                 }
@@ -253,7 +260,7 @@ impl Explorer {
         }
     }
 
-    #[cfg(not(all(windows, feature = "msstore-updater")))]
+    #[cfg(not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))))]
     pub(crate) fn ui_update(&mut self, _ui: &mut Ui) {}
 
     /// Asks, one clashing item at a time (like Explorer), whether to replace it, keep both with a

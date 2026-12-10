@@ -262,11 +262,13 @@ impl Explorer {
                 }
                 AppMsg::PropsMeta { id, meta } => self.props_meta_arrived(id, meta),
                 AppMsg::UpdateChecked { announce, result } => self.update_checked(announce, result),
-                #[cfg(all(windows, feature = "msstore-updater"))]
+                #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
                 AppMsg::UpdatePrepared => self.update_prepared(),
                 #[cfg(all(windows, feature = "msstore-updater"))]
                 AppMsg::StoreUpdatesReady(result) => self.store_updates_ready(result),
-                #[cfg(all(windows, feature = "msstore-updater"))]
+                #[cfg(feature = "github-updater")]
+                AppMsg::GitHubPatchReady(result) => self.github_patch_ready(result),
+                #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
                 AppMsg::UpdateProgress(progress) => self.update_progress(progress),
                 #[cfg(all(windows, feature = "msstore-updater"))]
                 AppMsg::UpdateInstallFinished(result) => self.update_install_finished(result),

@@ -70,16 +70,19 @@ pub(crate) enum AppMsg {
     },
     /// The "Check for updates" request finished (None = already up to date).
     UpdateChecked { announce: bool, result: Result<Option<UpdateInfo>, String> },
-    /// Ongoing file operations have finished cleaning up; ready to hand off to the native updater.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    /// Ongoing file operations have finished cleaning up; ready to hand off to the updater backend.
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     UpdatePrepared,
     /// Fresh Store update handles arrived on the UI thread for `RequestDownloadAndInstallStorePackageUpdatesAsync`.
     #[cfg(all(windows, feature = "msstore-updater"))]
     StoreUpdatesReady(Result<StorePendingUpdates, String>),
-    /// Live progress reported by the native package updater.
-    #[cfg(all(windows, feature = "msstore-updater"))]
+    /// Downloaded and verified GitHub patch artifact ready for launch/relaunch on the UI thread.
+    #[cfg(feature = "github-updater")]
+    GitHubPatchReady(Result<PreparedPatch, String>),
+    /// Live progress reported by the updater.
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
     UpdateProgress(UpdateProgress),
-    /// Native package update finished (completed, cancelled, or failed).
+    /// Update installation finished (completed, cancelled, or failed).
     #[cfg(all(windows, feature = "msstore-updater"))]
     UpdateInstallFinished(Result<UpdateInstallOutcome, String>),
     /// The release notes for the "What's new" popup arrived: (version, notes).
