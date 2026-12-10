@@ -562,6 +562,7 @@ pub(crate) fn dialog_shell_with_footer<'a>(
     id: &str,
     title: &str,
     modal: bool,
+    scrim_radius: u8,
     width: f32,
     add: impl FnOnce(&mut Ui),
     footer: Option<Box<dyn FnOnce(&mut Ui) + 'a>>,
@@ -583,7 +584,7 @@ pub(crate) fn dialog_shell_with_footer<'a>(
                 clicked_outside = resp.clicked();
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::ZERO,
+                    CornerRadius::same(scrim_radius),
                     Color32::from_black_alpha(if pal.dark { 110 } else { 55 }),
                 );
             });

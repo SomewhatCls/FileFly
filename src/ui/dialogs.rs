@@ -14,6 +14,7 @@ impl Explorer {
             "confirm",
             "Delete permanently?",
             true,
+            window_corner_radius(ui.ctx(), self.win.use_custom_window_frame),
             m.accessibility_scale * 420.0,
             |ui| {
                 ui.label(&c.text);
@@ -56,6 +57,7 @@ impl Explorer {
             "whats_new",
             "What's new",
             true,
+            window_corner_radius(ui.ctx(), self.win.use_custom_window_frame),
             (ui.content_rect().width() * 0.9).clamp(m.accessibility_scale * 300.0, m.accessibility_scale * 560.0),
             |ui| match state {
                 WhatsNew::Loading => {

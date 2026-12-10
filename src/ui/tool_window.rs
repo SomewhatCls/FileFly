@@ -107,7 +107,9 @@ pub(crate) fn tool_window(
         // is checked every frame against the actual OS window.
         ensure_backdrop(ui.ctx(), backdrop_key, &win_title, pal.dark, spec.transparency);
         let full = ui.max_rect();
-        ui.layer_painter(egui::LayerId::background()).rect_filled(full, 0.0, pal.layer);
+        let r_win = window_corner_radius(ui.ctx(), spec.custom_frame);
+        ui.layer_painter(egui::LayerId::background())
+            .rect_filled(full, CornerRadius::same(r_win), pal.layer);
 
         // Custom title bar: caption text, drag area, minimize / close.
         let caption = Rect::from_min_size(

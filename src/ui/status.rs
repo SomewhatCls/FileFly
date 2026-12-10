@@ -76,7 +76,7 @@ impl Explorer {
                     nw: 0,
                     ne: 0,
                     sw: 0,
-                    se: if get_desktop().contains("GNOME") && !Self::is_maximized(ui.ctx()) && self.core.settings.custom_frame {15}else{0},
+                    se: window_corner_radius(ui.ctx(), self.win.use_custom_window_frame),
                 }),
             )
             .show(ui, |ui| {

@@ -49,13 +49,14 @@ impl Explorer {
         let caption_w = m.accessibility_scale * 46.0 * 3.0;
         let r_tab = m.radius + 2;
         let wing = r_tab as f32;
+        let r_win = window_corner_radius(ui.ctx(), self.win.use_custom_window_frame);
         egui::Panel::top("tabs")
             .show_separator_line(false)
             .exact_size(bar_h)
             .frame(
                 bar_frame(&pal, 0.0, 0.0, 0.0, 0.0).corner_radius(CornerRadius {
-                    nw: if get_desktop().contains("GNOME") && !Self::is_maximized(ui.ctx()) && self.core.settings.custom_frame {15}else{0},
-                    ne: if get_desktop().contains("GNOME") && !Self::is_maximized(ui.ctx())  && self.core.settings.custom_frame {15}else{0},
+                    nw: r_win,
+                    ne: r_win,
                     sw: 0,
                     se: 0,
                 }),

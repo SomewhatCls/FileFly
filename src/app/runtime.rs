@@ -20,21 +20,11 @@ impl Explorer{
          ui.data_mut(|d| d.insert_temp(win_id("admin_retry_tab"), retry_tab));
          let painter = ui.layer_painter(egui::LayerId::background());
 
-        // Draws chrome layer depending on desktop environment
-        let corner_radius = match get_desktop() {
-            d if d.contains("KDE") => 0.0,
-            d if d.contains("GNOME") => 15.0,
-            d if d.is_empty() => 8.0,
-            _ => 15.0,
-        };
-
-         // Removes rounded corners on maximization for Linux installs.
-        // On Windows, corner_radius is already 0.0.
-        let radius = if !Self::is_maximized(ui.ctx()) { corner_radius } else { 0.0 };
+        let radius = window_corner_radius(ui.ctx(), self.win.use_custom_window_frame);
         // Applies the chrome to achieve a proper Mica effect for transparency effects.
         // Although Acrylic looks different, for now we will use the same layer.
         let bg = if self.core.transparency { self.win.pal.chrome } else { self.win.pal.base };
-        painter.rect_filled(rect, radius, bg);
+        painter.rect_filled(rect, CornerRadius::same(radius), bg);
 
         // Draw the interface.
         self.ui_tabs(ui, actions);

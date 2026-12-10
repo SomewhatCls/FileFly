@@ -349,8 +349,29 @@ pub(crate) fn caption_buttons(ui: &mut Ui, m: &Metrics, pal: &Palette, maximized
     }
 }
 
-pub fn get_desktop() -> String{
+pub fn get_desktop() -> String {
     std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+}
+
+/// Outer window corner radius (in points) for a desktop environment when using client-side
+/// decorations (`custom_frame` enabled and not maximized/fullscreen).
+fn desktop_corner_radius(desktop: &str) -> u8 {
+    if desktop.is_empty() {
+        0 // Windows: DWM handles window corner rounding natively.
+    } else if desktop.contains("KDE") {
+        5 // KDE Plasma 6 Breeze default (Frame_FrameRadius = 2.5 * smallSpacing).
+    } else {
+        15 // GNOME (GTK4 / libadwaita) and other Linux desktops.
+    }
+}
+
+/// Outer window corner radius (in points) for client-drawn rounding when using the custom window
+/// frame. Returns `0` when native decorations are active, when maximized/fullscreen, or on Windows.
+pub(crate) fn window_corner_radius(ctx: &egui::Context, custom_frame: bool) -> u8 {
+    if !custom_frame || !can_resize(ctx) {
+        return 0;
+    }
+    desktop_corner_radius(&get_desktop())
 }
 
 /// Draws KDE-style caption buttons (minimize, maximize, close, restore).

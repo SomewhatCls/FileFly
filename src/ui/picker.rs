@@ -771,11 +771,24 @@ impl Explorer {
                 None
             };
 
+            let r_win = window_corner_radius(ui.ctx(), self.win.use_custom_window_frame);
+            let bg = if pal.transparency != TransparencyEffect::None { pal.chrome } else { pal.base };
+            ui.layer_painter(egui::LayerId::background()).rect_filled(
+                ui.ctx().content_rect(),
+                CornerRadius::same(r_win),
+                bg,
+            );
+
             // ---- title bar
             egui::Panel::top("pk_title")
                 .show_separator_line(false)
                 .exact_size(bar_h)
-                .frame(bar_frame(&pal, 0.0, 0.0, 0.0, 0.0))
+                .frame(bar_frame(&pal, 0.0, 0.0, 0.0, 0.0).corner_radius(CornerRadius {
+                    nw: r_win,
+                    ne: r_win,
+                    sw: 0,
+                    se: 0,
+                }))
                 .show(ui, |ui| {
                     let full = ui.max_rect();
                     let caption_w = m.accessibility_scale * 46.0 * 2.0;
@@ -810,7 +823,16 @@ impl Explorer {
                     m.accessibility_scale * 150.0..=m.accessibility_scale * 400.0
                 )
                 .show_separator_line(false)
-                .frame(bar_frame(&pal, m.pad * 0.6, m.pad * 0.6, m.pad * 0.4, m.pad * 0.4))
+                .frame(
+                    bar_frame(&pal, m.pad * 0.6, m.pad * 0.6, m.pad * 0.4, m.pad * 0.4).corner_radius(
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: r_win,
+                            se: 0,
+                        },
+                    ),
+                )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("pk_nav_scroll")
@@ -923,7 +945,15 @@ impl Explorer {
             // ---- bottom: destination, options, buttons
             egui::Panel::bottom("pk_footer")
                 .show_separator_line(false)
-                .frame(layer_frame(&pal, m.pad * 1.5, m.pad * 1.5, m.pad * 0.5, m.pad * 1.1))
+                .frame(
+                    layer_frame(&pal, m.pad * 1.5, m.pad * 1.5, m.pad * 0.5, m.pad * 1.1)
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 0,
+                            se: r_win,
+                        }),
+                )
                 .show(ui, |ui| {
                     let blocker = p.blocker();
                     if let Some(msg) = p.problem.as_ref().or(blocker.as_ref()) {
@@ -1046,20 +1076,6 @@ impl Explorer {
                 ui.ctx().memory_mut(|mem| mem.request_focus(win_id("pk_search")));
             }
 
-            // Draws chrome layer depending on desktop environment
-            let corner_radius = match get_desktop() {
-                d if d.contains("KDE") => 0.0,
-                d if d.contains("GNOME") => 15.0,
-                d if d.is_empty() => 8.0,
-                _ => 15.0,
-            };
-
-            if self.win.pal.transparency != TransparencyEffect::None {
-                ui.painter().rect_filled(ui.ctx().content_rect(), corner_radius, self.win.pal.chrome);
-            } else {
-                ui.painter().rect_filled(ui.ctx().content_rect(),
-                                         if !Self::is_maximized(ui.ctx()){corner_radius}else{0.0}, self.win.pal.layer);
-            }
             if let Some(cursor) = resize_cursor {
                 ui.ctx().set_cursor_icon(cursor);
             }

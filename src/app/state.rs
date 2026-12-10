@@ -563,11 +563,6 @@ impl Explorer {
         }
     }
 
-    /// Returns true if the Window is maximized.
-    pub(crate) fn is_maximized(ctx: &egui::Context) -> bool {
-        ctx.input(|i| i.viewport().maximized) == Some(true)
-    }
-
     //paste key detection workaround
     pub(crate) fn paste_key_down(&self) -> bool {
         use device_query::{DeviceQuery, Keycode};
