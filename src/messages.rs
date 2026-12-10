@@ -125,7 +125,7 @@ pub(crate) enum Action {
     DeletePermanently(Vec<PathBuf>),
     NewFolder,
     NewFile,
-    Properties(PathBuf),
+    Properties(PathBuf, Option<egui::Pos2>),
     OpenContaining(PathBuf),
     PeaOpen(PathBuf),
     PeaAdd(PathBuf),

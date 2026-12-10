@@ -189,6 +189,7 @@ impl Explorer {
             transparency: self.win.backdrop_transparency.unwrap_or(TransparencyEffect::None),
             custom_frame: self.core.settings.custom_frame,
             hold_open: false,
+            anchor: None,
         };
         let mut choice = 0;
         let closed = tool_window(ctx, &m, &pal, &spec, |ui| {

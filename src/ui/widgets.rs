@@ -537,8 +537,21 @@ pub(crate) fn menu_scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         .show(ui, add);
 }
 
+/// Window-local position where the currently open context menu was right-clicked.
+pub(crate) fn context_menu_pos(ui: &Ui) -> Option<egui::Pos2> {
+    ui.ctx().data(|d| d.get_temp::<egui::Pos2>(win_id("context_menu_pos")))
+}
+
 /// `resp.context_menu(..)` with the scrolling behavior of `menu_scroll`.
 pub(crate) fn scroll_context_menu(resp: &egui::Response, add: impl FnOnce(&mut Ui)) {
+    if resp.secondary_clicked() {
+        if let Some(pos) = resp
+            .interact_pointer_pos()
+            .or_else(|| resp.ctx.input(|i| i.pointer.interact_pos()))
+        {
+            resp.ctx.data_mut(|d| d.insert_temp(win_id("context_menu_pos"), pos));
+        }
+    }
     let frame = egui::Frame::popup(&resp.ctx.global_style())
         .outer_margin(Margin::symmetric(0, MENU_PADDING));
 

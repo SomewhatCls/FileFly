@@ -497,7 +497,7 @@ impl Explorer {
                     }
                 }
             }
-            Action::Properties(p) => self.open_properties(p),
+            Action::Properties(p, anchor) => self.open_properties(p, anchor),
             Action::OpenContaining(p) => {
                 if let Some(parent) = p
                     .parent()

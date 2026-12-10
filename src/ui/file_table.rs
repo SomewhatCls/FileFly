@@ -267,6 +267,10 @@ pub(crate) fn table_ui(
             if menu_item(ui, m, pal, Some("code"), "Open in Terminal", None, true) {
                 actions.push(Action::OpenTerminal(dir.clone()));
             }
+            #[cfg(windows)]
+            if menu_item(ui, m, pal, Some("app"), "Open with…", None, !ro) {
+                actions.push(Action::OpenWith(dir.clone()));
+            }
             if menu_item(ui, m, pal, Some("app"), "Open folder as administrator", None, !ro) {
                 actions.push(Action::OpenFolderAsAdmin(dir.clone()));
             }
@@ -284,7 +288,7 @@ pub(crate) fn table_ui(
                 actions.push(Action::Refresh);
             }
             if menu_item(ui, m, pal, Some("info"), "Properties", None, true) {
-                actions.push(Action::Properties(dir.clone()));
+                actions.push(Action::Properties(dir.clone(), context_menu_pos(ui)));
             }
         });
     }
@@ -698,8 +702,7 @@ pub(crate) fn table_ui(
                         Some("Alt+Enter"),
                         true,
                     ) {
-                        actions.push(Action::Properties(p.clone()));
-                        
+                        actions.push(Action::Properties(p.clone(), context_menu_pos(ui)));
                     }
                 });
                 }
