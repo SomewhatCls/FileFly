@@ -267,6 +267,10 @@ pub(crate) fn table_ui(
             if menu_item(ui, m, pal, Some("code"), "Open in Terminal", None, true) {
                 actions.push(Action::OpenTerminal(dir.clone()));
             }
+            #[cfg(windows)]
+            if menu_item(ui, m, pal, Some("app"), "Open with…", None, !ro) {
+                actions.push(Action::OpenWith(dir.clone()));
+            }
             if menu_item(ui, m, pal, Some("app"), "Open folder as administrator", None, !ro) {
                 actions.push(Action::OpenFolderAsAdmin(dir.clone()));
             }
