@@ -239,7 +239,8 @@ impl Explorer {
                                     pal.accent.gamma_multiply(0.75),
                                 );
                             }
-                            let close_sz = m.small_icon * 2.0;
+                            let close_icon = m.icon * 0.8;
+                            let close_sz = (m.pad * 3.25).max(close_icon);
                             let close_rect = Rect::from_center_size(
                                 pos2(rect.right() - m.pad * 0.8 - close_sz / 2.0, rect.center().y),
                                 vec2(close_sz, close_sz),
@@ -298,22 +299,11 @@ impl Explorer {
                                 false,
                             );
                             if show_close {
-                                if close.hovered() || close.is_pointer_button_down_on() {
-                                    let c = if close.is_pointer_button_down_on() {
-                                        pal.subtle_pressed
-                                    } else {
-                                        pal.subtle_pressed
-                                    };
-                                    ui.painter().rect_filled(
-                                        close_rect,
-                                        CornerRadius::same(m.radius),
-                                        c,
-                                    );
-                                }
+                                hover_fill(ui, close_rect, &close, &pal, &m);
                                 draw_icon(
                                     ui,
                                     close_rect.center(),
-                                    m.icon * 0.8,
+                                    close_icon,
                                     "close",
                                     if close.hovered() {
                                         pal.text
