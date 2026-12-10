@@ -328,6 +328,66 @@ pub(crate) fn cmd_dropdown_wide<R>(
     res.map(|r| r.inner)
 }
 
+/// Paints a single notification bar of `width` and returns `(button_clicked, close_clicked)`.
+fn draw_notice_bar(
+    ui: &mut Ui,
+    m: &Metrics,
+    pal: &Palette,
+    text_id: Id,
+    btn_id: Id,
+    close_id: Id,
+    width: f32,
+    n: &Notice,
+    button_label: Option<&str>,
+) -> (bool, bool) {
+    let is_err = n.kind == NoticeKind::Error;
+    let (fg, bg) = if is_err {
+        (pal.danger, pal.danger_bg)
+    } else {
+        (pal.success, pal.success_bg)
+    };
+    let btn_w = button_label.map_or(0.0, |label| text_width(ui, label, m.font * 0.95) + m.pad * 2.0);
+
+    let (r, _) = ui.allocate_exact_size(vec2(width, m.row_h * 1.1), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(m.radius), bg);
+    let text_rect = Rect::from_min_max(
+        r.min + vec2(m.pad, 0.0),
+        r.max - vec2(m.pad * 3.0 + m.small_icon + btn_w, 0.0),
+    );
+    paint_text(ui, text_rect, &n.text, FontId::proportional(m.font), fg, false);
+    // The text is one elided line; the tooltip has all of it.
+    ui.interact(text_rect, text_id, Sense::hover()).on_hover_text(&n.text);
+
+    let close = Rect::from_center_size(
+        pos2(r.right() - m.pad - m.small_icon / 2.0, r.center().y),
+        vec2(m.ctl_h * 0.8, m.ctl_h * 0.8),
+    );
+    let mut btn_clicked = false;
+    if let Some(label) = button_label {
+        let right = r.right() - m.pad * 3.0 - m.small_icon;
+        let br = Rect::from_min_max(
+            pos2(right - btn_w + m.pad, r.top() + m.row_h * 0.15),
+            pos2(right, r.bottom() - m.row_h * 0.15),
+        );
+        let resp = ui.interact(br, btn_id, Sense::click());
+        hover_fill(ui, br, &resp, pal, m);
+        ui.painter().text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(m.font * 0.95),
+            fg,
+        );
+        btn_clicked = resp.clicked();
+    }
+    let resp = ui.interact(close, close_id, Sense::click());
+    hover_fill(ui, close, &resp, pal, m);
+    draw_icon(ui, close.center(), m.small_icon * 0.8, "close", fg);
+    let close_clicked = resp.clicked();
+    ui.add_space(m.pad * 0.5);
+    (btn_clicked, close_clicked)
+}
+
 /// The notification bar at the top of a view: errors in red, everything else in green, with an optional
 /// action button and a close button.
 ///
@@ -349,11 +409,6 @@ pub(crate) fn notice_bar(
     let Some(n) = shown else { return };
 
     let is_err = n.kind == NoticeKind::Error;
-    let (fg, bg) = if is_err {
-        (pal.danger, pal.danger_bg)
-    } else {
-        (pal.success, pal.success_bg)
-    };
     // "Try as administrator" only makes sense for errors.
     let admin_offer = is_err && ui.data(|d| d.get_temp::<u64>(win_id("admin_retry_tab"))) == Some(tab_id);
     let button: Option<(String, Action)> = if admin_offer {
@@ -361,54 +416,90 @@ pub(crate) fn notice_bar(
     } else {
         n.button.as_ref().map(|b| (b.label.clone(), b.action.clone()))
     };
-    let btn_w = button
-        .as_ref()
-        .map_or(0.0, |(label, _)| text_width(ui, label, m.font * 0.95) + m.pad * 2.0);
 
-    let (r, _) = ui.allocate_exact_size(vec2(width, m.row_h * 1.1), Sense::hover());
-    ui.painter().rect_filled(r, CornerRadius::same(m.radius), bg);
-    let text_rect = Rect::from_min_max(
-        r.min + vec2(m.pad, 0.0),
-        r.max - vec2(m.pad * 3.0 + m.small_icon + btn_w, 0.0),
+    let (btn_clicked, close_clicked) = draw_notice_bar(
+        ui,
+        m,
+        pal,
+        Id::unique(("notice_text", tab_id)),
+        Id::unique(("notice_btn", tab_id)),
+        Id::unique(("notice_close", tab_id)),
+        width,
+        &n,
+        button.as_ref().map(|(label, _)| label.as_str()),
     );
-    paint_text(ui, text_rect, &n.text, FontId::proportional(m.font), fg, false);
-    // The text is one elided line; the tooltip has all of it.
-    ui.interact(text_rect, Id::unique(("notice_text", tab_id)), Sense::hover()).on_hover_text(&n.text);
-
-    let close = Rect::from_center_size(
-        pos2(r.right() - m.pad - m.small_icon / 2.0, r.center().y),
-        vec2(m.ctl_h * 0.8, m.ctl_h * 0.8),
-    );
-    if let Some((label, act)) = button {
-        let right = r.right() - m.pad * 3.0 - m.small_icon;
-        let br = Rect::from_min_max(
-            pos2(right - btn_w + m.pad, r.top() + m.row_h * 0.15),
-            pos2(right, r.bottom() - m.row_h * 0.15),
-        );
-        let resp = ui.interact(br, Id::unique(("notice_btn", tab_id)), Sense::click());
-        hover_fill(ui, br, &resp, pal, m);
-        ui.painter().text(
-            br.center(),
-            Align2::CENTER_CENTER,
-            &label,
-            FontId::proportional(m.font * 0.95),
-            fg,
-        );
-        if resp.clicked() {
+    if btn_clicked {
+        if let Some((_, act)) = button {
             actions.push(act);
             if !admin_offer {
-                *notice = None; // e.g. clicking Download dismisses the update notice
+                *notice = None;
             }
         }
     }
-    let resp = ui.interact(close, Id::unique(("notice_close", tab_id)), Sense::click());
-    hover_fill(ui, close, &resp, pal, m);
-    draw_icon(ui, close.center(), m.small_icon * 0.8, "close", fg);
-    if resp.clicked() {
+    if close_clicked {
         *notice = None;
         *error = None;
     }
-    ui.add_space(m.pad * 0.5);
+}
+
+/// Persistent app-wide notification bar rendered across the top of the central area, above all
+/// tabs and split panes, until explicitly closed (or cleared by its own action handler).
+/// Returns `(remaining_rect, dismissed)`.
+pub(crate) fn app_notice_bar(
+    ui: &mut Ui,
+    m: &Metrics,
+    pal: &Palette,
+    rect: Rect,
+    notice: &mut Option<Notice>,
+    actions: &mut Vec<Action>,
+) -> (Rect, bool) {
+    let Some(n) = notice.clone() else {
+        return (rect, false);
+    };
+    let top_pad = m.pad * 0.4;
+    let bar_h = m.row_h * 1.1;
+    let bottom_pad = m.pad * 0.5;
+    let width = (rect.width() - m.pad * 2.0).max(0.0);
+    let bar_area = Rect::from_min_max(
+        pos2(rect.left() + m.pad, rect.top() + top_pad),
+        pos2(rect.right() - m.pad, (rect.top() + top_pad + bar_h + bottom_pad).min(rect.bottom())),
+    );
+    let (btn_clicked, close_clicked) = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(win_id("app_notice_bar"))
+                .max_rect(bar_area),
+            |ui| {
+                draw_notice_bar(
+                    ui,
+                    m,
+                    pal,
+                    win_id("app_notice_text"),
+                    win_id("app_notice_btn"),
+                    win_id("app_notice_close"),
+                    width,
+                    &n,
+                    n.button.as_ref().map(|b| b.label.as_str()),
+                )
+            },
+        )
+        .inner;
+
+    if btn_clicked {
+        if let Some(btn) = n.button {
+            actions.push(btn.action);
+        }
+    }
+    let mut dismissed = false;
+    if close_clicked {
+        *notice = None;
+        dismissed = true;
+    }
+    let next_top = (rect.top() + top_pad + bar_h + bottom_pad).min(rect.bottom());
+    (
+        Rect::from_min_max(pos2(rect.left(), next_top), rect.max),
+        dismissed,
+    )
 }
 
 pub(crate) fn vsep(ui: &mut Ui, m: &Metrics, pal: &Palette) {
@@ -659,6 +750,65 @@ pub(crate) fn dialog_shell_with_footer<'a>(
     }
     closed |= clicked_outside && !first_frame;
     closed || (ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.egui_wants_keyboard_input())
+}
+
+/// Non-dismissible Fluent modal dialog with dimmed scrim (no close button, ignores Esc / outside clicks).
+#[cfg(all(windows, feature = "msstore-updater"))]
+pub(crate) fn dialog_shell_blocking(
+    ui: &mut Ui,
+    m: &Metrics,
+    pal: &Palette,
+    id: &str,
+    title: &str,
+    scrim_radius: u8,
+    width: f32,
+    add: impl FnOnce(&mut Ui),
+) {
+    let screen = ui.content_rect();
+    egui::Area::new(Id::unique((id, "scrim")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(scrim_radius),
+                Color32::from_black_alpha(if pal.dark { 130 } else { 70 }),
+            );
+        });
+    let radius = (m.radius as f32 * 1.6).round() as u8;
+    egui::Window::new(title)
+        .id(Id::unique(id))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::window(&ui.global_style())
+                .fill(dialog_surface(pal))
+                .corner_radius(CornerRadius::same(radius))
+                .shadow(popup_shadow(pal.dark))
+                .stroke(Stroke::new(1.0_f32, pal.divider))
+                .inner_margin(Margin::ZERO),
+        )
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = m.pad * 0.6;
+            let side = (m.pad * 2.5) as i8;
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: side,
+                    right: side,
+                    top: (m.pad * 2.0) as i8,
+                    bottom: side,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.label(RichText::new(title).size(m.font * 1.4).color(pal.text));
+                    ui.add_space(m.pad * 0.8);
+                    add(ui);
+                });
+        });
 }
 
 pub(crate) fn theme_pref(t: ThemeChoice) -> egui::ThemePreference {

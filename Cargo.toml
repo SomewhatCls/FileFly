@@ -6,6 +6,16 @@ license="AGPL-3.0-or-later"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56.0"
+windows = { version = "0.62", optional = true, features = [
+    "Foundation_Collections",
+    "Services_Store",
+    "Win32_Foundation",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Recovery",
+    "Win32_UI_Shell",
+] }
+windows-collections = { version = "0.3", optional = true }
+windows-future = { version = "0.3", optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 window-vibrancy = "0.8.1"
@@ -51,4 +61,5 @@ desktop_entry = "other/FileFly.desktop"
 [features]
 default = ["github-updater", "set-default"]
 github-updater = []
+msstore-updater = ["dep:windows", "dep:windows-collections", "dep:windows-future"]
 set-default = []

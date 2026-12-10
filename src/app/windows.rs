@@ -461,6 +461,10 @@ impl Explorer {
             set_taskbar_icon(&n);
             self.win.native = Some(n);
             self.win.last_title.clear(); // makes the title code set the real title
+            #[cfg(all(windows, feature = "msstore-updater"))]
+            if std::mem::take(&mut self.core.pending_startup_update_check) {
+                self.check_for_update(true);
+            }
         } else {
             self.win.ui.request_repaint();
         }
@@ -553,7 +557,9 @@ impl Explorer {
 
         // Collect actions triggered by the UI and shortcuts.
         let mut actions: Vec<Action> = Vec::new();
-        self.collect_shortcuts(ui, &mut actions);
+        if !self.is_update_blocking() {
+            self.collect_shortcuts(ui, &mut actions);
+        }
 
         if self.win.tab_drag.is_some() {
             self.draw_backdrop_blur(ui);
@@ -571,6 +577,7 @@ impl Explorer {
         self.ui_confirm(ui);
         self.ui_picker(ui);
         self.ui_whats_new(ui);
+        self.ui_update(ui);
         // Dialogs that belong to no window (operations, paste and restore questions): shown by the focused
         // window only, as its child windows, so a question never appears twice. They are not drawn
         // from the hidden root: egui does not run the callback of a viewport nested in a hidden window.

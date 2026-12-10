@@ -158,14 +158,17 @@ impl Explorer {
         let mut grabbed: Option<u64> = None;
         let mut tree = self.win.tiles.take();
         let frame = layer_frame(&pal, 0.0, 0.0, 0.0, 0.0);
+        let mut banner_dismissed = false;
 
         match tree.as_mut() {
             None => {
                 let cols = &mut self.core.settings.col_widths;
+                let banner = &mut self.core.update_banner;
                 let tab = &mut self.win.tabs[active];
                 let tab_id = tab.id;
                 egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-                    let rect = ui.max_rect();
+                    let (rect, dismissed) = app_notice_bar(ui, &m, &pal, ui.max_rect(), banner, actions);
+                    banner_dismissed = dismissed;
                     panes.push((tab_id, rect));
                     tab_body(
                         ui,
@@ -188,8 +191,10 @@ impl Explorer {
             Some(t) => {
                 let tabs = &mut self.win.tabs;
                 let cols = &mut self.core.settings.col_widths;
+                let banner = &mut self.core.update_banner;
                 egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-                    let full = ui.max_rect();
+                    let (full, dismissed) = app_notice_bar(ui, &m, &pal, ui.max_rect(), banner, actions);
+                    banner_dismissed = dismissed;
                     let mut rects: Vec<(u64, Rect)> = Vec::new();
                     layout_tiles(ui, t, full, &m, &pal, &mut rects);
                     let press = ui.input(|i| {
@@ -325,6 +330,9 @@ impl Explorer {
             }
         }
         self.win.tiles = tree;
+        if banner_dismissed {
+            self.core.waker.wake();
+        }
         if grabbed.is_some() {
             self.win.tab_drag = grabbed;
         }

@@ -70,6 +70,18 @@ pub(crate) enum AppMsg {
     },
     /// The "Check for updates" request finished (None = already up to date).
     UpdateChecked { announce: bool, result: Result<Option<UpdateInfo>, String> },
+    /// Ongoing file operations have finished cleaning up; ready to hand off to the native updater.
+    #[cfg(all(windows, feature = "msstore-updater"))]
+    UpdatePrepared,
+    /// Fresh Store update handles arrived on the UI thread for `RequestDownloadAndInstallStorePackageUpdatesAsync`.
+    #[cfg(all(windows, feature = "msstore-updater"))]
+    StoreUpdatesReady(Result<StorePendingUpdates, String>),
+    /// Live progress reported by the native package updater.
+    #[cfg(all(windows, feature = "msstore-updater"))]
+    UpdateProgress(UpdateProgress),
+    /// Native package update finished (completed, cancelled, or failed).
+    #[cfg(all(windows, feature = "msstore-updater"))]
+    UpdateInstallFinished(Result<UpdateInstallOutcome, String>),
     /// The release notes for the "What's new" popup arrived: (version, notes).
     ReleaseNotes(Result<(String, String), String>),
     /// A .lnk file was resolved (see `shortcut.rs`).
@@ -147,8 +159,8 @@ pub(crate) enum Action {
     SelectAll,
     /// Requests newest release.
     CheckForUpdate,
-    /// Opens the download link in the user's browser.
-    DownloadUpdate,
+    /// Starts updating (opens download link on GitHub builds, or opens install confirmation on packaged builds).
+    ApplyUpdate,
     /// Context menu on a .lnk file: open the folder its target lives in and select the target.
     OpenShortcutLocation(PathBuf),
 }

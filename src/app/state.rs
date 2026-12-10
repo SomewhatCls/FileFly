@@ -67,6 +67,11 @@ pub(crate) struct Core {
     pub(crate) refresh_ui: bool,
     /// Current state of the update request.
     pub(crate) update: UpdateState,
+    /// Persistent app-wide update banner shown across all tabs and windows until dismissed.
+    pub(crate) update_banner: Option<Notice>,
+    /// Deferred startup check for the native packaged updater: runs once the first window has an HWND.
+    #[cfg(all(windows, feature = "msstore-updater"))]
+    pub(crate) pending_startup_update_check: bool,
     /// This stores which entry icons are currently being probed, to prevent
     /// threads from probing the same ones.
     pub(crate) probed_icons: HashSet<PathBuf>,
@@ -323,7 +328,7 @@ impl Explorer {
         let mut settings = load_settings();
         settings.session_readonly = open_dir.is_some();
         let git_activated = settings.git_activated;
-        let check_for_update = settings.startup_update_check;
+        let check_for_update = settings.startup_update_check_enabled();
 
         let (msg_tx, msg_rx) = mpsc::channel();
         let (idx_tx, idx_rx) = mpsc::channel();
@@ -411,6 +416,9 @@ impl Explorer {
             transparency: system_transparency(),
             refresh_ui: false,
             update: UpdateState::Idle,
+            update_banner: None,
+            #[cfg(all(windows, feature = "msstore-updater"))]
+            pending_startup_update_check: check_for_update,
             probed_icons: HashSet::new(),
             extract_staging: Vec::new(),
             deferred_extracts: Vec::new(),
@@ -448,6 +456,8 @@ impl Explorer {
         if check_for_update {
             app.check_for_update(true);
         }
+        #[cfg(not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))))]
+        let _ = check_for_update;
         // Tabs load when they first become visible (see `ui`), so restoring many tabs
         // doesn't read every folder and hold every listing in memory at once.
         app.on_active_changed();

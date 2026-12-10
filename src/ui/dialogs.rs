@@ -94,6 +94,168 @@ impl Explorer {
         }
     }
 
+    /// Confirmation warning, blocking progress overlay, and error modal for the native updater.
+    #[cfg(all(windows, feature = "msstore-updater"))]
+    pub(crate) fn ui_update(&mut self, ui: &mut Ui) {
+        let (m, pal) = (self.win.m, self.win.pal);
+        let scrim_radius = window_corner_radius(ui.ctx(), self.win.use_custom_window_frame);
+        let width = (ui.content_rect().width() * 0.85)
+            .clamp(m.accessibility_scale * 300.0, m.accessibility_scale * 440.0);
+
+        match self.core.update.clone() {
+            UpdateState::ConfirmInstall(_) => {
+                if !self.is_focus_window() {
+                    return;
+                }
+                let active_ops = self.core.ops.len();
+                let mut choice = 0u8;
+                let closed = dialog_shell_with_footer(
+                    ui,
+                    &m,
+                    &pal,
+                    "update_confirm",
+                    "Update FileFly?",
+                    true,
+                    scrim_radius,
+                    width,
+                    |ui| {
+                        ui.label(
+                            "Installing this update will close and restart FileFly, and will terminate all ongoing file operations.",
+                        );
+                        if active_ops > 0 {
+                            ui.add_space(m.pad * 0.4);
+                            let msg = if active_ops == 1 {
+                                "There is currently 1 ongoing file operation that will be terminated.".to_owned()
+                            } else {
+                                format!("There are currently {active_ops} ongoing file operations that will be terminated.")
+                            };
+                            ui.label(RichText::new(msg).color(pal.danger));
+                        }
+                    },
+                    Some(Box::new(|ui| {
+                        // Right to left: Cancel sits rightmost, matching Windows dialog conventions.
+                        if secondary_button(ui, &m, &pal, "Cancel").clicked() {
+                            choice = 2;
+                        }
+                        let proceed = if active_ops > 0 {
+                            danger_button(ui, &m, &pal, "Update anyway")
+                        } else {
+                            primary_button(ui, &m, &pal, "Update")
+                        };
+                        if proceed.clicked() {
+                            choice = 1;
+                        }
+                    })),
+                );
+                match (choice, closed) {
+                    (1, _) => self.confirm_update_install(),
+                    (2, _) | (_, true) => self.cancel_update_confirm(),
+                    _ => {}
+                }
+            }
+            UpdateState::Updating { progress, .. } => {
+                let headline = match progress.phase {
+                    UpdatePhase::Preparing => "Preparing update…",
+                    UpdatePhase::Pending => "Waiting for update to start…",
+                    UpdatePhase::Downloading => "Downloading update…",
+                    UpdatePhase::Deploying => "Installing update…",
+                };
+                let detail = match progress.phase {
+                    UpdatePhase::Preparing => {
+                        "Stopping ongoing operations and saving your session…".to_owned()
+                    }
+                    UpdatePhase::Pending => {
+                        "Approve the system prompt if asked. FileFly will restart automatically once complete."
+                            .to_owned()
+                    }
+                    UpdatePhase::Downloading => {
+                        if progress.total_bytes > 0 {
+                            if let Some(frac) = progress.progress {
+                                format!(
+                                    "{} / {} ({:.0}%)",
+                                    format_size(progress.downloaded_bytes),
+                                    format_size(progress.total_bytes),
+                                    frac * 100.0
+                                )
+                            } else {
+                                format!(
+                                    "{} / {}",
+                                    format_size(progress.downloaded_bytes),
+                                    format_size(progress.total_bytes)
+                                )
+                            }
+                        } else if let Some(frac) = progress.progress {
+                            format!("{:.0}%", frac * 100.0)
+                        } else {
+                            "Downloading the latest version…".to_owned()
+                        }
+                    }
+                    UpdatePhase::Deploying => {
+                        "FileFly will close and restart automatically once the update finishes."
+                            .to_owned()
+                    }
+                };
+
+                dialog_shell_blocking(
+                    ui,
+                    &m,
+                    &pal,
+                    "update_progress",
+                    "Updating FileFly",
+                    scrim_radius,
+                    width,
+                    |ui| {
+                        ui.label(RichText::new(headline).color(pal.text));
+                        ui.add_space(m.pad * 0.4);
+                        crate::ui::ops_dialog::progress_bar(ui, &m, &pal, progress.progress, false);
+                        ui.add_space(m.pad * 0.4);
+                        ui.label(RichText::new(detail).size(m.font * 0.92).color(pal.text_secondary));
+                    },
+                );
+                // Keep the indeterminate progress bar animating smoothly until completion or OS restart.
+                if progress.progress.is_none() {
+                    ui.ctx().request_repaint();
+                }
+            }
+            UpdateState::InstallFailed { error, .. } => {
+                if !self.is_focus_window() {
+                    return;
+                }
+                let (mut retry, mut close) = (false, false);
+                let closed = dialog_shell_with_footer(
+                    ui,
+                    &m,
+                    &pal,
+                    "update_failed",
+                    "Update failed",
+                    true,
+                    scrim_radius,
+                    width,
+                    |ui| {
+                        ui.label(RichText::new(error).color(pal.text_secondary));
+                    },
+                    Some(Box::new(|ui| {
+                        if primary_button(ui, &m, &pal, "Close").clicked() {
+                            close = true;
+                        }
+                        if secondary_button(ui, &m, &pal, "Try again").clicked() {
+                            retry = true;
+                        }
+                    })),
+                );
+                if retry {
+                    self.confirm_update_install();
+                } else if close || closed {
+                    self.dismiss_install_error();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(all(windows, feature = "msstore-updater")))]
+    pub(crate) fn ui_update(&mut self, _ui: &mut Ui) {}
+
     /// Asks, one clashing item at a time (like Explorer), whether to replace it, keep both with a
     /// "(n)" suffix, or skip it. "Do this for all" answers the remaining ones the same way.
     pub(crate) fn ui_conflict(&mut self, ctx: &egui::Context) {
