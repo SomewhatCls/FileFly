@@ -19,22 +19,9 @@ pub(crate) fn bar_frame(pal: &Palette, l: f32, r: f32, t: f32, b: f32) -> egui::
     egui::Frame::new().fill(fill).inner_margin(margin(l, r, t, b))
 }
 
-/// The big rounded "card" on the right (nav row, command bar, file list, status bar share it).
-pub(crate) fn layer_frame(
-    pal: &Palette,
-    radius: u8,
-    l: f32,
-    r: f32,
-    t: f32,
-    b: f32,
-    round_top_left: bool,
-) -> egui::Frame {
-    let cr = if round_top_left && pal.transparency != TransparencyEffect::None {
-        CornerRadius { nw: radius * 2, ..CornerRadius::ZERO }
-    } else {
-        CornerRadius::ZERO
-    };
-    egui::Frame::new().fill(pal.layer).corner_radius(cr).inner_margin(margin(l, r, t, b))
+/// Flat `pal.layer` card band (command bar, file list, status bar share it).
+pub(crate) fn layer_frame(pal: &Palette, l: f32, r: f32, t: f32, b: f32) -> egui::Frame {
+    egui::Frame::new().fill(pal.layer).inner_margin(margin(l, r, t, b))
 }
 
 /// Wraps a pill around a label with a given color.
@@ -575,6 +562,7 @@ pub(crate) fn dialog_shell_with_footer<'a>(
     id: &str,
     title: &str,
     modal: bool,
+    scrim_radius: u8,
     width: f32,
     add: impl FnOnce(&mut Ui),
     footer: Option<Box<dyn FnOnce(&mut Ui) + 'a>>,
@@ -596,7 +584,7 @@ pub(crate) fn dialog_shell_with_footer<'a>(
                 clicked_outside = resp.clicked();
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::ZERO,
+                    CornerRadius::same(scrim_radius),
                     Color32::from_black_alpha(if pal.dark { 110 } else { 55 }),
                 );
             });

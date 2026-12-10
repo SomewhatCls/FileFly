@@ -487,43 +487,40 @@ impl Explorer {
     //ui_nav represents the navbar found below the tabs.
     pub(crate) fn ui_nav(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let (m, pal) = (self.win.m, self.win.pal);
-        let nw = (((m.radius + 2) as f32) * (1.0 - self.win.first_anim)).round() as u8;
+        let nw_r = ((m.radius + 2) as f32) * (1.0 - self.win.first_anim);
         let tab = &mut self.win.tabs[self.win.active];
         let (can_back, can_fwd, can_up) = (
             !tab.back.is_empty(),
             !tab.fwd.is_empty(),
             !tab.special() && tab.dir.parent().is_some(),
         );
-        egui::Panel::top("nav")
-            .show_separator_line(false)
-            .frame(band_frame(&pal, nw, m.pad, m.pad, m.pad * 0.8, m.pad * 0.2))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;
-                    match nav_buttons(ui, &m, &pal, can_back, can_fwd, can_up) {
-                        Some(NavCmd::Back) => actions.push(Action::Back),
-                        Some(NavCmd::Forward) => actions.push(Action::Forward),
-                        Some(NavCmd::Up) => actions.push(Action::Up),
-                        Some(NavCmd::Refresh) => actions.push(Action::Refresh),
-                        None => {}
-                    }
-                    if let Some(page) = tab.page {
-                        ui.add_space(m.pad * 0.5);
-                        let w = ui.available_width().max(m.accessibility_scale * 120.0);
-                        special_address(ui, &m, &pal, tab, w, page.icon(), page.title(), actions);
-                        return;
-                    }
+        nw_band_panel(ui, "nav", &pal, nw_r, m.pad, m.pad, m.pad * 0.8, m.pad * 0.2, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;
+                match nav_buttons(ui, &m, &pal, can_back, can_fwd, can_up) {
+                    Some(NavCmd::Back) => actions.push(Action::Back),
+                    Some(NavCmd::Forward) => actions.push(Action::Forward),
+                    Some(NavCmd::Up) => actions.push(Action::Up),
+                    Some(NavCmd::Refresh) => actions.push(Action::Refresh),
+                    None => {}
+                }
+                if let Some(page) = tab.page {
                     ui.add_space(m.pad * 0.5);
-                    let (addr_w, search_w) = nav_widths(ui, &m, 260.0);
-                    if tab.trash.is_some() {
-                        special_address(ui, &m, &pal, tab, addr_w, "recycle_bin", "Recycle Bin", actions);
-                    } else {
-                        address_bar(ui, &m, &pal, tab, addr_w, actions);
-                    }
-                    ui.add_space(m.pad * 0.5);
-                    search_box(ui, &m, &pal, tab, search_w);
-                });
+                    let w = ui.available_width().max(m.accessibility_scale * 120.0);
+                    special_address(ui, &m, &pal, tab, w, page.icon(), page.title(), actions);
+                    return;
+                }
+                ui.add_space(m.pad * 0.5);
+                let (addr_w, search_w) = nav_widths(ui, &m, 260.0);
+                if tab.trash.is_some() {
+                    special_address(ui, &m, &pal, tab, addr_w, "recycle_bin", "Recycle Bin", actions);
+                } else {
+                    address_bar(ui, &m, &pal, tab, addr_w, actions);
+                }
+                ui.add_space(m.pad * 0.5);
+                search_box(ui, &m, &pal, tab, search_w);
             });
+        });
     }
 
     //ui_command is the bottom section of the navbar, where you can find quick commands and the settings button
@@ -560,15 +557,7 @@ impl Explorer {
         let whats_new_unread = self.core.settings.whats_new_seen != env!("CARGO_PKG_VERSION");
         egui::Panel::top("command")
             .show_separator_line(false)
-            .frame(layer_frame(
-                &pal,
-                m.radius,
-                m.pad,
-                m.pad,
-                0.0,
-                m.pad * 0.3,
-                false,
-            ))
+            .frame(layer_frame(&pal, m.pad, m.pad, 0.0, m.pad * 0.3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;

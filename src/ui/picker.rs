@@ -747,8 +747,6 @@ impl Explorer {
             builder = builder.with_position(pos);
         }
         let bar_h = (m.accessibility_scale * 32.0).round();
-        // Rounded corners of the card where it meets the sidebar (none without a backdrop).
-        let card_r: u8 = m.radius + 2;
         let instance = p.instance;
         let vid = egui::ViewportId::from_hash_of(("folder-picker", instance));
 
@@ -773,11 +771,24 @@ impl Explorer {
                 None
             };
 
+            let r_win = window_corner_radius(ui.ctx(), self.win.use_custom_window_frame);
+            let bg = if pal.transparency != TransparencyEffect::None { pal.chrome } else { pal.base };
+            ui.layer_painter(egui::LayerId::background()).rect_filled(
+                ui.ctx().content_rect(),
+                CornerRadius::same(r_win),
+                bg,
+            );
+
             // ---- title bar
             egui::Panel::top("pk_title")
                 .show_separator_line(false)
                 .exact_size(bar_h)
-                .frame(bar_frame(&pal, 0.0, 0.0, 0.0, 0.0))
+                .frame(bar_frame(&pal, 0.0, 0.0, 0.0, 0.0).corner_radius(CornerRadius {
+                    nw: r_win,
+                    ne: r_win,
+                    sw: 0,
+                    se: 0,
+                }))
                 .show(ui, |ui| {
                     let full = ui.max_rect();
                     let caption_w = m.accessibility_scale * 46.0 * 2.0;
@@ -812,7 +823,16 @@ impl Explorer {
                     m.accessibility_scale * 150.0..=m.accessibility_scale * 400.0
                 )
                 .show_separator_line(false)
-                .frame(bar_frame(&pal, m.pad * 0.6, m.pad * 0.6, m.pad * 0.4, m.pad * 0.4))
+                .frame(
+                    bar_frame(&pal, m.pad * 0.6, m.pad * 0.6, m.pad * 0.4, m.pad * 0.4).corner_radius(
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: r_win,
+                            se: 0,
+                        },
+                    ),
+                )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("pk_nav_scroll")
@@ -855,48 +875,45 @@ impl Explorer {
                 });
 
             // ---- navigation row: Back / Forward / Up / Refresh, address bar, search
-            egui::Panel::top("pk_nav")
-                .show_separator_line(false)
-                .frame(band_frame(&pal, card_r, m.pad, m.pad, m.pad * 0.7, m.pad * 0.3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;
-                        match nav_buttons(ui, &m, &pal, !p.back.is_empty(), !p.fwd.is_empty(), p.dir.parent().is_some()) {
-                            Some(NavCmd::Back) => input.back = true,
-                            Some(NavCmd::Forward) => input.forward = true,
-                            Some(NavCmd::Up) => input.go = p.dir.parent().map(Path::to_path_buf),
-                            Some(NavCmd::Refresh) => input.refresh = true,
-                            None => {}
+            nw_band_panel(ui, "pk_nav", &pal, (m.radius + 2) as f32, m.pad, m.pad, m.pad * 0.7, m.pad * 0.3, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;
+                    match nav_buttons(ui, &m, &pal, !p.back.is_empty(), !p.fwd.is_empty(), p.dir.parent().is_some()) {
+                        Some(NavCmd::Back) => input.back = true,
+                        Some(NavCmd::Forward) => input.forward = true,
+                        Some(NavCmd::Up) => input.go = p.dir.parent().map(Path::to_path_buf),
+                        Some(NavCmd::Refresh) => input.refresh = true,
+                        None => {}
+                    }
+                    ui.add_space(m.pad * 0.5);
+                    let (addr_w, search_w) = nav_widths(ui, &m, 240.0);
+                    let state = AddrState { text: &mut p.address, editing: &mut p.editing_addr, focus: &mut p.addr_focus };
+                    match breadcrumb_bar(ui, &m, &pal, win_id("pk_addr_edit"), &p.dir, state, addr_w) {
+                        Some(AddrEvent::Go(path)) => input.go = Some(path),
+                        Some(AddrEvent::Submit(text)) => input.go = Some(PathBuf::from(expand_env(text.trim()))),
+                        Some(AddrEvent::Cancelled) => {
+                            eat_escape(ui); // Esc in the field must not close the dialog
                         }
-                        ui.add_space(m.pad * 0.5);
-                        let (addr_w, search_w) = nav_widths(ui, &m, 240.0);
-                        let state = AddrState { text: &mut p.address, editing: &mut p.editing_addr, focus: &mut p.addr_focus };
-                        match breadcrumb_bar(ui, &m, &pal, win_id("pk_addr_edit"), &p.dir, state, addr_w) {
-                            Some(AddrEvent::Go(path)) => input.go = Some(path),
-                            Some(AddrEvent::Submit(text)) => input.go = Some(PathBuf::from(expand_env(text.trim()))),
-                            Some(AddrEvent::Cancelled) => {
-                                eat_escape(ui); // Esc in the field must not close the dialog
-                            }
-                            None => {}
-                        }
-                        ui.add_space(m.pad * 0.5);
-                        let folder = p
-                            .dir
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.dir.display().to_string());
-                        let hint = format!("Search {}", truncate(&folder, 18));
-                        let tip = Some("Search this folder (Ctrl+F)");
-                        if search_pill(ui, &m, &pal, win_id("pk_search"), &mut p.search, hint, tip, None, true, search_w) {
-                            p.start_search(ui.ctx());
-                        }
-                    });
+                        None => {}
+                    }
+                    ui.add_space(m.pad * 0.5);
+                    let folder = p
+                        .dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.dir.display().to_string());
+                    let hint = format!("Search {}", truncate(&folder, 18));
+                    let tip = Some("Search this folder (Ctrl+F)");
+                    if search_pill(ui, &m, &pal, win_id("pk_search"), &mut p.search, hint, tip, None, true, search_w) {
+                        p.start_search(ui.ctx());
+                    }
                 });
+            });
 
             // ---- command bar
             egui::Panel::top("pk_cmd")
                 .show_separator_line(false)
-                .frame(layer_frame(&pal, m.radius, m.pad, m.pad, 0.0, m.pad * 0.3, false))
+                .frame(layer_frame(&pal, m.pad, m.pad, 0.0, m.pad * 0.3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;
@@ -928,7 +945,15 @@ impl Explorer {
             // ---- bottom: destination, options, buttons
             egui::Panel::bottom("pk_footer")
                 .show_separator_line(false)
-                .frame(layer_frame(&pal, m.radius, m.pad * 1.5, m.pad * 1.5, m.pad * 0.5, m.pad * 1.1, false).corner_radius(CornerRadius::ZERO))
+                .frame(
+                    layer_frame(&pal, m.pad * 1.5, m.pad * 1.5, m.pad * 0.5, m.pad * 1.1)
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 0,
+                            se: r_win,
+                        }),
+                )
                 .show(ui, |ui| {
                     let blocker = p.blocker();
                     if let Some(msg) = p.problem.as_ref().or(blocker.as_ref()) {
@@ -957,7 +982,7 @@ impl Explorer {
 
             // ---- the folder list
             egui::CentralPanel::default()
-                .frame(layer_frame(&pal, 0, m.pad, m.pad, m.pad * 0.4, m.pad * 0.4, false))
+                .frame(layer_frame(&pal, m.pad, m.pad, m.pad * 0.4, m.pad * 0.4))
                 .show(ui, |ui| {
                     folder_list(ui, &m, &pal, &mut p, &mut input, self.core.indexer.is_some());
                 });
@@ -1051,20 +1076,6 @@ impl Explorer {
                 ui.ctx().memory_mut(|mem| mem.request_focus(win_id("pk_search")));
             }
 
-            // Draws chrome layer depending on desktop environment
-            let corner_radius = match get_desktop() {
-                d if d.contains("KDE") => 0.0,
-                d if d.contains("GNOME") => 15.0,
-                d if d.is_empty() => 8.0,
-                _ => 15.0,
-            };
-
-            if self.win.pal.transparency != TransparencyEffect::None {
-                ui.painter().rect_filled(ui.ctx().content_rect(), corner_radius, self.win.pal.chrome);
-            } else {
-                ui.painter().rect_filled(ui.ctx().content_rect(),
-                                         if !Self::is_maximized(ui.ctx()){corner_radius}else{0.0}, self.win.pal.layer);
-            }
             if let Some(cursor) = resize_cursor {
                 ui.ctx().set_cursor_icon(cursor);
             }
