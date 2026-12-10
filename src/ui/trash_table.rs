@@ -3,6 +3,7 @@
 use crate::prelude::*;
 
 /// The Recycle Bin list: multi-select (Ctrl / Shift), sortable columns, virtualized rows.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn trash_table_ui(
     ui: &mut Ui,
     m: &Metrics,
@@ -11,6 +12,7 @@ pub(crate) fn trash_table_ui(
     tab_id: u64,
     notice: &mut Option<Notice>,
     searching: bool,
+    hit: Rect,
     // Ids of items a running operation is working on: dimmed, and can't be restored or deleted again.
     busy: &HashSet<std::ffi::OsString>,
     actions: &mut Vec<Action>,
@@ -29,10 +31,11 @@ pub(crate) fn trash_table_ui(
         loading,
         ..
     } = tr;
-    let avail = (ui.available_width() - m.pad * 0.5).max(100.0);
+    let table = Table::new("trash", tab_id, hit, ui, m);
+    let avail = table.avail();
 
     // Same notification bar as the file view: the tab's notice, or the Recycle Bin's own error text.
-    notice_bar(ui, m, pal, tab_id, avail, notice, error, actions);
+    table.notice_bar(ui, m, pal, notice, error, actions);
 
     // Columns after Name: Original location, Date deleted, Size. Dropped in that order when narrow.
     // The Size column always has room for the widest regular value ("999.9 MB") plus the spinner.
@@ -48,8 +51,6 @@ pub(crate) fn trash_table_ui(
     }
     let name_w = (avail - total(&show)).max(0.0);
 
-    let header_h = m.row_h * 0.95;
-    let (hrect, _) = ui.allocate_exact_size(vec2(avail, header_h), Sense::hover());
     let labels = ["Name", "Original location", "Date deleted", "Size"];
     let sorts = [
         TrashSort::Name,
@@ -57,82 +58,33 @@ pub(crate) fn trash_table_ui(
         TrashSort::Deleted,
         TrashSort::Size,
     ];
-    let mut x = hrect.left();
-    for c in 0..4 {
-        if c > 0 && !show[c - 1] {
-            continue;
-        }
-        let cw = if c == 0 { name_w } else { widths[c - 1] };
-        let crect = Rect::from_min_size(pos2(x, hrect.top()), vec2(cw, header_h));
-        x += cw;
-        let resp = ui.interact(crect, Id::unique(("trash_hdr", c)), Sense::click());
-        hover_fill(ui, crect.shrink2(vec2(m.accessibility_scale * 2.0, m.accessibility_scale * 2.0)), &resp, pal, m);
-        let active = *sort_col == sorts[c];
-        let color = if active { pal.text } else { pal.text_secondary };
-        let right = c == 3;
-        let text_left = if c == 0 {
-            crect.left() + m.pad * 1.7 + m.icon
+    let columns = [0usize, 1, 2, 3].map(|c| TableColumn {
+        label: labels[c],
+        width: if c == 0 { name_w } else { widths[c - 1] },
+        visible: c == 0 || show[c - 1],
+        align_right: c == 3,
+        sort_active: *sort_col == sorts[c],
+        sort_asc: *sort_asc,
+    });
+    if let Some(c) = table.header(ui, m, pal, &columns) {
+        if *sort_col == sorts[c] {
+            *sort_asc = !*sort_asc;
         } else {
-            crect.left() + m.pad * 0.6
-        };
-        let tr_rect = Rect::from_min_max(
-            pos2(text_left, crect.top()),
-            pos2(crect.right() - m.pad * 0.6, crect.bottom()),
-        );
-        paint_text(
-            ui,
-            tr_rect,
-            labels[c],
-            FontId::proportional(m.font * 0.93),
-            color,
-            right,
-        );
-        if active {
-            let tw = text_width(ui, labels[c], m.font * 0.93);
-            let ax = if right {
-                tr_rect.right() - tw - m.small_icon * 0.7
-            } else {
-                (text_left + tw + m.small_icon * 0.7).min(crect.right() - m.small_icon * 0.5)
-            };
-            draw_icon(
-                ui,
-                pos2(ax, crect.center().y),
-                m.small_icon * 0.75,
-                if *sort_asc {
-                    "sort_ascending"
-                } else {
-                    "sort_descending"
-                },
-                pal.text_secondary,
-            );
+            *sort_col = sorts[c];
+            *sort_asc = c != 2;
         }
-        if resp.clicked() {
-            if active {
-                *sort_asc = !*sort_asc;
-            } else {
-                *sort_col = sorts[c];
-                *sort_asc = c != 2;
-            }
-            *needs_sort = true;
-            ui.request_repaint();
-        }
+        *needs_sort = true;
+        ui.request_repaint();
     }
-    ui.painter().line_segment(
-        [
-            pos2(hrect.left(), hrect.bottom()),
-            pos2(hrect.right(), hrect.bottom()),
-        ],
-        Stroke::new(1.0_f32, pal.divider),
-    );
 
-    let body_rect = ui.available_rect_before_wrap();
-    let body_resp = ui.interact(body_rect, win_id("trash_body"), Sense::click());
-    if body_resp.clicked() {
+    let body = table.begin_body(ui, m);
+    if body.clicked() {
         selected.clear();
+        *anchor = None;
     }
     // Emptying the bin would also take the items an operation is working on.
     let any_rows = !rows.is_empty() && busy.is_empty();
-    scroll_context_menu(&body_resp, |ui| {
+    body.context_menu(|ui| {
         if menu_item_tip(
             ui,
             m,
@@ -159,84 +111,31 @@ pub(crate) fn trash_table_ui(
         } else {
             "The Recycle Bin is empty"
         };
-        ui.painter().text(
-            pos2(body_rect.center().x, body_rect.top() + m.row_h * 2.5),
-            Align2::CENTER_CENTER,
-            msg,
-            FontId::proportional(m.font),
-            pal.text_secondary,
-        );
+        body.empty_message(ui, m, pal, msg);
         return;
     }
 
-    let row_h = m.row_h;
-    ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical()
-        .id_salt("trash_rows")
-        .scroll_source(ScrollSource {
-            drag: DragScroll::Never,
-            ..Default::default()
-        })
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, view.len(), |ui, range| {
-            let content_top = ui.max_rect().top() - range.start as f32 * row_h;
-            let band_hit = ui.clip_rect();
-            let band = rubber_band(
-                ui,
-                m,
-                win_id("trash_rubber"),
-                content_top,
-                row_h,
-                view.len(),
-                true,
-                band_hit,
-            );
-            if let Some(u) = &band {
-                let base_id = win_id("trash_rubber_base");
-                if u.started {
-                    let base: Vec<usize> = if u.additive {
-                        selected.iter().copied().collect()
-                    } else {
-                        Vec::new()
-                    };
-                    ui.data_mut(|d| d.insert_temp(base_id, base));
-                }
-                let base: Vec<usize> = ui.data(|d| d.get_temp(base_id)).unwrap_or_default();
-                selected.clear();
-                selected.extend(base);
-                if let Some((lo, hi)) = u.span {
-                    for vi in lo..=hi {
-                        selected.insert(view[vi]);
-                    }
-                }
-                if let Some(end) = u.end {
-                    *anchor = Some(end);
-                }
+    body.scroll_rows(
+        ui,
+        m,
+        pal,
+        ("trash_rows", tab_id),
+        view.len(),
+        RubberBandMode::Anywhere,
+        scroll_to,
+        scroll_center,
+        |ui, list| {
+            if let Some(Some(end)) = list.apply_band(ui, selected, |vi| view[vi]) {
+                *anchor = Some(end);
             }
-            for vi in range.clone() {
+            list.for_each_row(ui, |ui, vi, row_ctx| {
                 let ri = view[vi];
                 let row = &rows[ri];
                 let is_busy = busy.contains(&row.item.id);
-                let (rect, resp) = ui.allocate_exact_size(vec2(avail, row_h), Sense::click());
                 let is_sel = selected.contains(&ri);
-                let bg = if is_sel {
-                    sel_fill(pal, resp.hovered())
-                } else if resp.hovered() {
-                    pal.hover
-                } else {
-                    Color32::TRANSPARENT
-                };
-                if bg != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(
-                        rect.shrink2(vec2(m.accessibility_scale * 2.0, m.accessibility_scale)),
-                        CornerRadius::same(m.radius),
-                        bg,
-                    );
-                }
-                if is_sel {
-                    paint_sel_marker(ui, rect, m, pal);
-                }
-                let icon_center = pos2(rect.left() + m.pad + m.icon / 2.0, rect.center().y);
+                let (rect, resp) = table_row(ui, m, pal, row_ctx, is_sel);
+
+                let icon_center = row_icon_center(rect, m);
                 if row.is_dir {
                     draw_path_icon(ui, icon_center, m.icon, &row.icon_key, Path::new(""), row.icon, pal.text);
                 } else if let Some(p) = row.icon_path.as_deref() {
@@ -248,7 +147,7 @@ pub(crate) fn trash_table_ui(
                 // summed keeps its spinner at the row's right edge, and the name makes room for it.
                 let edge_spinner = row.size_pending && !show[2];
                 let spinner_d = size_spinner_diameter(m);
-                let name_left = rect.left() + m.pad * 1.7 + m.icon;
+                let name_left = row_name_left(rect, m);
                 let name_right = (rect.left() + name_w - m.pad * 0.5
                     - if edge_spinner { spinner_d + m.pad } else { 0.0 })
                 .max(name_left);
@@ -266,7 +165,7 @@ pub(crate) fn trash_table_ui(
                     if !show[ci] {
                         continue;
                     }
-                    let cell = Rect::from_min_size(pos2(cx, rect.top()), vec2(widths[ci], row_h))
+                    let cell = Rect::from_min_size(pos2(cx, rect.top()), vec2(widths[ci], row_ctx.row_h))
                         .shrink2(vec2(m.pad * 0.6, 0.0));
                     let text = match ci {
                         0 => row.location.as_str(),
@@ -323,7 +222,6 @@ pub(crate) fn trash_table_ui(
                 scroll_context_menu(&resp, |ui| {
                     if menu_item_tip(ui, m, pal, Some("restore"), "Restore", None, !is_busy, Some("Being restored or deleted right now")) {
                         actions.push(Action::TrashRestoreSelected);
-                        
                     }
                     if menu_item_tip(
                         ui,
@@ -336,22 +234,11 @@ pub(crate) fn trash_table_ui(
                         Some("Being restored or deleted right now"),
                     ) {
                         actions.push(Action::TrashPurgeSelected);
-                        
                     }
                 });
-            }
-            if let Some(u) = &band {
-                paint_band(ui, pal, u.rect);
-            }
-            if let Some(vi) = scroll_to.take() {
-                let top = ui.max_rect().top() - range.start as f32 * row_h;
-                let target = Rect::from_min_size(
-                    pos2(ui.max_rect().left(), top + vi as f32 * row_h),
-                    vec2(avail, row_h),
-                );
-                ui.scroll_to_rect(target, std::mem::take(scroll_center).then_some(Align::Center));
-            }
-        });
+            });
+        },
+    );
 }
 
 #[cfg(test)]
@@ -405,7 +292,8 @@ mod tests {
         let mut out = ctx.run_ui(raw, |ui| {
             origin = ui.cursor().min;
             width = ui.available_width();
-            trash_table_ui(ui, &m, &pal, tr, 1, notice, false, &HashSet::new(), &mut actions);
+            let hit = ui.max_rect();
+            trash_table_ui(ui, &m, &pal, tr, 1, notice, false, hit, &HashSet::new(), &mut actions);
         });
         out.textures_delta.clear(); // there is no renderer to upload them; egui panics when a frame's deltas are dropped
         Frame { text: painted_text(&out), origin, width }
@@ -438,6 +326,97 @@ mod tests {
         let mut tr = TrashState::new();
         tr.loading = false;
         tr
+    }
+
+    fn bin_with_rows(count: usize) -> TrashState {
+        let mut tr = bin();
+        for i in 0..count {
+            let name = format!("file_{i}.txt");
+            tr.rows.push(trash_bin::TrashRow {
+                item: trash_bin::Item {
+                    id: std::ffi::OsString::from(format!("id_{i}")),
+                    name: std::ffi::OsString::from(&name),
+                    original_parent: PathBuf::from("C:\\tmp"),
+                    time_deleted: 0,
+                },
+                name_lc: name.to_lowercase(),
+                name,
+                location: "C:\\tmp".to_owned(),
+                location_lc: "c:\\tmp".to_owned(),
+                is_dir: false,
+                deleted: None,
+                date_text: String::new(),
+                size: Some(128),
+                size_text: "128 B".to_owned(),
+                icon: "file",
+                icon_key: String::new(),
+                icon_path: None,
+                dir_path: None,
+                size_pending: false,
+            });
+            tr.view.push(i);
+        }
+        tr
+    }
+
+    /// Runs one frame with a resizable left sidebar (`resize_grab_radius_side = 2.0`, matching
+    /// `ui_sidebar`) next to a CentralPanel laying out `trash_table_ui` with `gutter = m.pad`.
+    fn frame_with_sidebar(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        tr: &mut TrashState,
+    ) -> (Rect, Rect, egui::CursorIcon) {
+        let (m, pal) = look();
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut sidebar_rect = Rect::NOTHING;
+        let mut pane_rect = Rect::NOTHING;
+        let mut notice = None;
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            let old_grab = ui.style().interaction.resize_grab_radius_side;
+            ui.style_mut().interaction.resize_grab_radius_side = 2.0;
+            let panel = egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(m.accessibility_scale * 200.0)
+                .size_range(m.accessibility_scale * 150.0..=m.accessibility_scale * 400.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.allocate_space(ui.available_size());
+                });
+            ui.style_mut().interaction.resize_grab_radius_side = old_grab;
+            sidebar_rect = panel.response.rect;
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    pane_rect = rect;
+                    table_pane(ui, rect, &m, 1, |ui, hit| {
+                        trash_table_ui(
+                            ui,
+                            &m,
+                            &pal,
+                            tr,
+                            1,
+                            &mut notice,
+                            false,
+                            hit,
+                            &HashSet::new(),
+                            &mut actions,
+                        );
+                    });
+                });
+        });
+        let cursor = out.platform_output.cursor_icon;
+        out.textures_delta.clear();
+        (sidebar_rect, pane_rect, cursor)
     }
 
     #[test]
@@ -488,5 +467,92 @@ mod tests {
         assert!(notice.is_none() && tr.error.is_none(), "the close button did not clear the error");
         let after = frame(&ctx, vec![], &mut tr, &mut notice);
         assert!(!shows(&after, "job error") && !shows(&after, "load error"), "{:?}", after.text);
+    }
+
+    #[test]
+    fn sidebar_resize_edge_does_not_start_trash_rubber_band() {
+        let ctx = egui::Context::default();
+        let (m, _) = look();
+        let mut tr = bin_with_rows(5);
+        let (sb0, pane, _) = frame_with_sidebar(&ctx, 0.0, vec![], &mut tr);
+        let y0 = pane.top() + m.row_h * 1.5;
+        let press = pos2(pane.left() + 1.0, y0);
+        let drag = pos2(pane.left() + 40.0, y0 + m.row_h * 2.0);
+
+        let (_, _, hover_cursor) =
+            frame_with_sidebar(&ctx, 0.1, vec![egui::Event::PointerMoved(press)], &mut tr);
+        assert_eq!(
+            hover_cursor,
+            egui::CursorIcon::ResizeHorizontal,
+            "sidebar edge should still offer horizontal resize"
+        );
+        frame_with_sidebar(
+            &ctx,
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            &mut tr,
+        );
+        let (sb1, _, _) =
+            frame_with_sidebar(&ctx, 0.3, vec![egui::Event::PointerMoved(drag)], &mut tr);
+        assert!(
+            tr.selected.is_empty(),
+            "dragging the sidebar resize edge must not rubber-band select trash rows: {:?}",
+            tr.selected
+        );
+        assert!(
+            sb1.width() > sb0.width(),
+            "sidebar should have resized (before={}, after={})",
+            sb0.width(),
+            sb1.width()
+        );
+    }
+
+    #[test]
+    fn left_gutter_drag_selects_trash_rows_without_resizing_sidebar() {
+        let ctx = egui::Context::default();
+        let (m, _) = look();
+        let mut tr = bin_with_rows(5);
+        let (sb0, pane, _) = frame_with_sidebar(&ctx, 0.0, vec![], &mut tr);
+        // Inside the left m.pad gutter, right past sidebar_edge_margin (2.5 * scale), before rows start (m.pad).
+        let y0 = pane.top() + m.row_h * 1.5;
+        let press = pos2(pane.left() + m.accessibility_scale * 3.0, y0);
+        let drag = pos2(pane.left() + 80.0, y0 + m.row_h * 2.0);
+
+        let (_, _, hover_cursor) =
+            frame_with_sidebar(&ctx, 0.1, vec![egui::Event::PointerMoved(press)], &mut tr);
+        assert_ne!(
+            hover_cursor,
+            egui::CursorIcon::ResizeHorizontal,
+            "left gutter past sidebar_edge_margin must not show sidebar resize cursor"
+        );
+        frame_with_sidebar(
+            &ctx,
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            &mut tr,
+        );
+        let (sb1, _, _) =
+            frame_with_sidebar(&ctx, 0.3, vec![egui::Event::PointerMoved(drag)], &mut tr);
+        assert!(
+            !tr.selected.is_empty(),
+            "dragging from the left gutter ({}..{}) must rubber-band select trash rows",
+            pane.left(),
+            pane.left() + m.pad
+        );
+        assert_eq!(
+            sb1.width(),
+            sb0.width(),
+            "left-gutter rubber-band drag must not resize the sidebar"
+        );
     }
 }

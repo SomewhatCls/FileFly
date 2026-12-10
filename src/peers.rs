@@ -207,7 +207,7 @@ impl Peers {
                         let _ = fs::remove_file(&p);
                     }
                 }
-                if got {
+                if got || inbox.lock().is_ok_and(|v| !v.is_empty()) {
                     waker.wake();
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -220,6 +220,10 @@ impl Peers {
         if let Ok(mut g) = self.info.lock() {
             *g = Some(info);
         }
+    }
+
+    pub fn has_inbox(&self) -> bool {
+        self.inbox.lock().is_ok_and(|v| !v.is_empty())
     }
 
     pub fn take_inbox(&self) -> Vec<Handover> {
@@ -569,6 +573,43 @@ mod tests {
         let gone = base.join("does-not-exist");
         assert!(matches!(join_or_lead(&base, Some(&gone), false, Duration::from_millis(100)), Joined::Lead(None)));
         assert!(!base.join("inbox").exists(), "nothing was handed over");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn peers_wakes_until_inbox_is_drained() {
+        use std::sync::atomic::AtomicUsize;
+        let base = scratch("wake");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = Waker::default();
+        let w2 = Arc::clone(&wakes);
+        waker.set(move |_| {
+            w2.fetch_add(1, Ordering::SeqCst);
+        });
+        let peers = Peers::new(waker, &base);
+        assert!(!peers.has_inbox());
+        assert!(write_handover(&base, std::process::id(), 9999, Path::new(""), "new").is_some());
+
+        // While the inbox stays undrained, the peer thread wakes initially and keeps nudging.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(peers.has_inbox());
+        assert!(wakes.load(Ordering::SeqCst) >= 2, "undrained handover must keep nudging the host");
+
+        let items = peers.take_inbox();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0], Handover::NewWindow));
+        assert!(!peers.has_inbox());
+
+        // Allow any in-flight wake from before `take_inbox` to finish, then confirm no further wakes occur.
+        std::thread::sleep(Duration::from_millis(50));
+        let after = wakes.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(wakes.load(Ordering::SeqCst), after);
+
+        peers.shutdown();
         let _ = fs::remove_dir_all(&base);
     }
 }

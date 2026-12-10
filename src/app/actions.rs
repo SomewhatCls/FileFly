@@ -499,7 +499,11 @@ impl Explorer {
             }
             Action::Properties(p) => self.open_properties(p),
             Action::OpenContaining(p) => {
-                if let Some(parent) = p.parent().map(Path::to_path_buf) {
+                if let Some(parent) = p
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                {
                     if trash_bin::SUPPORTED && Self::is_recycle_bin_dir(&parent) {
                         self.open_place(ti, Place::Page(Page::RecycleBin));
                     } else {

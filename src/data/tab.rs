@@ -114,6 +114,8 @@ pub(crate) struct Tab {
     pub(crate) scroll_center: bool,
     pub(crate) rename: Option<RenameState>,
     pub(crate) pending_rename: Option<PathBuf>,
+    /// Path to select and scroll into view once the next directory listing arrives.
+    pub(crate) pending_scroll: Option<PathBuf>,
     pub(crate) trash: Option<TrashState>,
     /// Set: this tab shows that page instead of a folder.
     pub(crate) page: Option<Page>,
@@ -170,6 +172,7 @@ impl Tab {
             scroll_center: false,
             rename: None,
             pending_rename: None,
+            pending_scroll: None,
             trash: None,
             page: None,
             search_job: None,
