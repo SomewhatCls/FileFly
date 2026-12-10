@@ -16,6 +16,9 @@ pub(crate) struct ToolWindow<'a> {
     /// The window's own close button / Alt+F4 only reports a request; the owner decides what it means.
     /// Set to hold the window open while the owner works on it (for example, to wait for a cancel).
     pub(crate) hold_open: bool,
+    /// Optional window-local point (e.g. where a context menu was right-clicked) to place an outer
+    /// corner of the newly spawned window at. When `None`, spawns near the current pointer instead.
+    pub(crate) anchor: Option<egui::Pos2>,
 }
 
 /// Keys of the state remembered about a window: the backdrop that was applied to it (and to which OS window),
@@ -30,15 +33,36 @@ fn position_id(key: &str) -> Id {
     Id::unique((key, "position"))
 }
 
-/// Next to the mouse pointer, when it is known and over this app (None: the system decides).
-fn near_pointer(ctx: &egui::Context, m: &Metrics, window_width: f32) -> Option<egui::Pos2> {
+/// Initial screen position for a newly created tool window (None: the system decides).
+/// With `anchor`, places an outer corner right at that window-local point; without it, offsets slightly
+/// from the current pointer.
+fn initial_position(
+    ctx: &egui::Context,
+    m: &Metrics,
+    window_width: f32,
+    anchor: Option<egui::Pos2>,
+) -> Option<egui::Pos2> {
     let (inner, pointer, monitor) =
         ctx.input(|i| (i.viewport().inner_rect, i.pointer.latest_pos(), i.viewport().monitor_size));
-    let mut at = inner?.min + pointer?.to_vec2() + egui::Vec2::splat(m.pad * 1.5);
+    let mut at = match anchor {
+        Some(pos) => inner?.min + pos.to_vec2(),
+        None => inner?.min + pointer?.to_vec2() + egui::Vec2::splat(m.pad * 1.5),
+    };
     // Keep it on screen: only judged on the monitor at the origin, where the monitor size says enough.
     if let Some(monitor) = monitor.filter(|mon| at.x >= 0.0 && at.y >= 0.0 && at.x < mon.x && at.y < mon.y) {
-        at.x = at.x.min(monitor.x - window_width).max(0.0);
-        at.y = at.y.min(monitor.y * 0.5).max(0.0);
+        if anchor.is_some() {
+            // Keep the anchor as an outer corner: flip left if it would extend past the right edge.
+            if at.x + window_width > monitor.x {
+                at.x = (at.x - window_width).max(0.0);
+            }
+            let min_visible_h = (m.accessibility_scale * 360.0).min(monitor.y);
+            if at.y + min_visible_h > monitor.y {
+                at.y = (monitor.y - min_visible_h).max(0.0);
+            }
+        } else {
+            at.x = at.x.min(monitor.x - window_width).max(0.0);
+            at.y = at.y.min(monitor.y * 0.5).max(0.0);
+        }
     }
     Some(at)
 }
@@ -82,7 +106,7 @@ pub(crate) fn tool_window(
         .with_decorations(!spec.custom_frame)
         .with_transparent(true);
     let position = ctx.data(|d| d.get_temp::<egui::Pos2>(position_id(spec.key))).or_else(|| {
-        let at = near_pointer(ctx, m, win_w)?;
+        let at = initial_position(ctx, m, win_w, spec.anchor)?;
         ctx.data_mut(|d| d.insert_temp(position_id(spec.key), at));
         Some(at)
     });

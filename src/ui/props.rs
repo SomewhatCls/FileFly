@@ -66,6 +66,7 @@ pub(crate) struct Props {
     pub(crate) error: Option<String>,
     pub(crate) refreshed: Instant,
     pub(crate) refreshing: bool,
+    pub(crate) anchor: Option<egui::Pos2>,
 }
 
 /// What the user asked for in the window during one frame.
@@ -282,7 +283,7 @@ fn props_content(
 
 impl Explorer {
     /// Opens the Properties window for `path` and starts counting what a folder contains.
-    pub(crate) fn open_properties(&mut self, path: PathBuf) {
+    pub(crate) fn open_properties(&mut self, path: PathBuf, anchor: Option<egui::Pos2>) {
         let id = self.core.props_gen.fetch_add(1, AO::SeqCst) + 1;
         let meta = read_props_meta(&path);
         let name = path
@@ -299,6 +300,7 @@ impl Explorer {
             error: None,
             refreshed: Instant::now(),
             refreshing: false,
+            anchor,
         };
         if props.meta.is_dir {
             props.stats_gen = self.spawn_folder_stats(&props.path);
@@ -369,6 +371,7 @@ impl Explorer {
             transparency: self.win.backdrop_transparency.unwrap_or(TransparencyEffect::None),
             custom_frame: self.core.settings.custom_frame,
             hold_open: false,
+            anchor: p.anchor,
         };
         let ctx = ui.ctx().clone();
         let mut asked = PropsUi::default();

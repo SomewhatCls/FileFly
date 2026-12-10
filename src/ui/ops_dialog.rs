@@ -351,6 +351,7 @@ impl Explorer {
             // The window's own close button / Alt+F4 cancels every cancelable operation in it (the window
             // then stays until they have really stopped); without any, it just hides them.
             hold_open: any_cancelable,
+            anchor: None,
         };
         let mut results: Vec<(usize, OpUi)> = Vec::new();
         let close_requested = tool_window(&ctx, &m, &pal, &spec, |ui| {

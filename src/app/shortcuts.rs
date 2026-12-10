@@ -130,7 +130,7 @@ impl Explorer {
                 }
                 // Before plain Enter, which would otherwise take Alt+Enter as well.
                 if i.consume_key(M::ALT, Key::Enter) {
-                    actions.push(Action::Properties(sel[0].clone()));
+                    actions.push(Action::Properties(sel[0].clone(), None));
                 }
                 // So that permanent delete isnt captured by moving to recycle bin.
                 if ev_delete_permanently || i.consume_key(M::SHIFT, Key::Delete) {

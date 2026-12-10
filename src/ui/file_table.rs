@@ -284,7 +284,7 @@ pub(crate) fn table_ui(
                 actions.push(Action::Refresh);
             }
             if menu_item(ui, m, pal, Some("info"), "Properties", None, true) {
-                actions.push(Action::Properties(dir.clone()));
+                actions.push(Action::Properties(dir.clone(), context_menu_pos(ui)));
             }
         });
     }
@@ -698,8 +698,7 @@ pub(crate) fn table_ui(
                         Some("Alt+Enter"),
                         true,
                     ) {
-                        actions.push(Action::Properties(p.clone()));
-                        
+                        actions.push(Action::Properties(p.clone(), context_menu_pos(ui)));
                     }
                 });
                 }
