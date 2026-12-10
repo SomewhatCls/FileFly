@@ -1,6 +1,7 @@
 //! Navigation bar, command bar, address bar and search box.
 
 use crate::prelude::*;
+use egui::emath::GuiRounding as _;
 
 pub(crate) fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
@@ -487,17 +488,31 @@ impl Explorer {
     //ui_nav represents the navbar found below the tabs.
     pub(crate) fn ui_nav(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let (m, pal) = (self.win.m, self.win.pal);
-        let nw = (((m.radius + 2) as f32) * (1.0 - self.win.first_anim)).round() as u8;
+        let nw_r = if pal.transparency != TransparencyEffect::None {
+            ((m.radius + 2) as f32) * (1.0 - self.win.first_anim)
+        } else {
+            0.0
+        };
         let tab = &mut self.win.tabs[self.win.active];
         let (can_back, can_fwd, can_up) = (
             !tab.back.is_empty(),
             !tab.fwd.is_empty(),
             !tab.special() && tab.dir.parent().is_some(),
         );
-        egui::Panel::top("nav")
+        let mut bg_slot: Option<(egui::layers::ShapeIdx, egui::Painter)> = None;
+        let panel = egui::Panel::top("nav")
             .show_separator_line(false)
-            .frame(band_frame(&pal, nw, m.pad, m.pad, m.pad * 0.8, m.pad * 0.2))
+            .frame(egui::Frame::new().inner_margin(Margin {
+                left: m.pad as i8,
+                right: m.pad as i8,
+                top: (m.pad * 0.8) as i8,
+                bottom: (m.pad * 0.2) as i8,
+            }))
             .show(ui, |ui| {
+                // Paint the band background as an unfeathered pixel-snapped mesh so its straight
+                // top/bottom edges tile seamlessly with the active tab above and command bar below.
+                let p = ui.painter().with_clip_rect(ui.ctx().content_rect());
+                bg_slot = Some((p.add(egui::Shape::Noop), p));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = m.accessibility_scale * 2.0;
                     match nav_buttons(ui, &m, &pal, can_back, can_fwd, can_up) {
@@ -524,6 +539,10 @@ impl Explorer {
                     search_box(ui, &m, &pal, tab, search_w);
                 });
             });
+        if let Some((idx, painter)) = bg_slot {
+            let rect = panel.response.rect.round_to_pixels(painter.pixels_per_point());
+            painter.set(idx, egui::Shape::mesh(rounded_nw_rect_mesh(rect, nw_r, pal.layer)));
+        }
     }
 
     //ui_command is the bottom section of the navbar, where you can find quick commands and the settings button

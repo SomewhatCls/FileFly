@@ -1,6 +1,7 @@
 //! Custom title bar parts: caption buttons, resize handles, tab wings.
 
 use crate::prelude::*;
+use egui::emath::GuiRounding as _;
 
 /// Number of chord segments used for quarter-circle tab fillets and corners.
 const FILLET_STEPS: usize = 10;
@@ -18,24 +19,18 @@ pub(crate) fn corner_fillet(
     if r < 0.5 {
         return;
     }
-    // The fillet meets its neighbours along its two straight sides (the ones through `apex`), which
-    // usually sit between physical pixels. Two separately anti-aliased edges that merely touch leave a
-    // hairline seam, so the shape is extended one pixel past both sides, into the neighbours (which
-    // share its colour). The arc itself is untouched.
-    let ov = 1.0 / painter.pixels_per_point();
+    // Snap `apex` with the same `round_to_pixels` epaint uses for square-cornered panels so both
+    // straight edges meet neighbouring panels bit-for-bit without an overlap strip (which would
+    // double-blend under semi-transparent fills).
+    let apex = apex.round_to_pixels(painter.pixels_per_point());
     let c = pos2(apex.x + sx * r, apex.y + sy * r);
     let mut mesh = egui::Mesh::default();
-    // Fan centre: the apex pushed out into both neighbours.
-    mesh.colored_vertex(pos2(apex.x - sx * ov, apex.y - sy * ov), color);
-    // Start of the arc, extended along the first straight side.
-    mesh.colored_vertex(pos2(apex.x - sx * ov, apex.y + sy * r), color);
+    mesh.colored_vertex(apex, color);
     for i in 0..=FILLET_STEPS {
         let a = std::f32::consts::FRAC_PI_2 * i as f32 / FILLET_STEPS as f32;
         mesh.colored_vertex(pos2(c.x - sx * r * a.cos(), c.y - sy * r * a.sin()), color);
     }
-    // End of the arc, extended along the second straight side.
-    mesh.colored_vertex(pos2(apex.x + sx * r, apex.y - sy * ov), color);
-    for i in 0..(FILLET_STEPS + 2) {
+    for i in 0..FILLET_STEPS {
         mesh.add_triangle(0, 1 + i as u32, 2 + i as u32);
     }
     painter.add(egui::Shape::mesh(mesh));
@@ -113,12 +108,12 @@ fn top_corner_dx_at_y(top: f32, r: f32, y: f32) -> f32 {
     0.0
 }
 
-/// Builds a single non-overlapping triangle mesh for a hovered inactive tab with the same rounded
-/// top corners and concave bottom wings as the active tab, truncated along any neighbouring active
-/// tab's edge and wing curve (and optional scroll-strip `clip_x` bounds) so semi-transparent fills
-/// never overlap and double-blend.
+/// Builds a single non-overlapping triangle mesh for a tab (rounded top corners of radius `r_top`
+/// and concave bottom wings of radii `left_wing` / `right_wing`), optionally truncated along a
+/// neighbouring tab's edge and wing curve or scroll-strip `clip_x` bounds so semi-transparent
+/// fills never overlap and double-blend.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn inactive_tab_mesh(
+pub(crate) fn tab_mesh(
     rect: Rect,
     r_top: f32,
     left_wing: f32,
@@ -265,6 +260,47 @@ pub(crate) fn inactive_tab_mesh(
             }
         }
         prev_row = Some((vl, vr, l, r));
+    }
+    mesh
+}
+
+/// Unfeathered rectangle mesh with only its top-left corner rounded by `r_nw`, so its straight
+/// top, bottom, and right edges tile seamlessly against adjacent pixel-snapped `pal.layer` shapes.
+pub(crate) fn rounded_nw_rect_mesh(rect: Rect, r_nw: f32, color: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || color == Color32::TRANSPARENT {
+        return mesh;
+    }
+    let r = r_nw.max(0.0).min(rect.width()).min(rect.height());
+    if r < 0.5 {
+        mesh.colored_vertex(rect.left_top(), color);
+        mesh.colored_vertex(rect.right_top(), color);
+        mesh.colored_vertex(rect.right_bottom(), color);
+        mesh.colored_vertex(rect.left_bottom(), color);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        return mesh;
+    }
+    let mut prev_row: Option<(u32, u32)> = None;
+    let mut push_row = |l: f32, y: f32| {
+        let vl = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(l, y), color);
+        let vr = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(rect.right(), y), color);
+        if let Some((pl, pr)) = prev_row {
+            mesh.add_triangle(pl, pr, vr);
+            mesh.add_triangle(pl, vr, vl);
+        }
+        prev_row = Some((vl, vr));
+    };
+    for i in 0..=FILLET_STEPS {
+        let a = std::f32::consts::FRAC_PI_2 * i as f32 / FILLET_STEPS as f32;
+        let l = rect.left() + r * (1.0 - a.sin());
+        let y = rect.top() + r * (1.0 - a.cos());
+        push_row(l, y);
+    }
+    if rect.bottom() > rect.top() + r + 1e-4 {
+        push_row(rect.left(), rect.bottom());
     }
     mesh
 }
@@ -603,7 +639,7 @@ mod tests {
                 for active_wing in [0.0, 4.0, 6.0, 10.0] {
                     // Neighbour on the left.
                     let left_edge = rect.left() - gap;
-                    let left_mesh = inactive_tab_mesh(
+                    let left_mesh = tab_mesh(
                         rect,
                         6.0,
                         own_wing,
@@ -622,7 +658,7 @@ mod tests {
 
                     // Neighbour on the right.
                     let right_edge = rect.right() + gap;
-                    let right_mesh = inactive_tab_mesh(
+                    let right_mesh = tab_mesh(
                         rect,
                         6.0,
                         own_wing,
