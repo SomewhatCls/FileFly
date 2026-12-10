@@ -71,15 +71,7 @@ impl Explorer {
         egui::Panel::bottom("status")
             .show_separator_line(false)
             .frame(
-                layer_frame(
-                    &pal,
-                    m.radius,
-                    m.pad * 1.5,
-                    m.pad,
-                    m.pad * 0.4,
-                    m.pad * 0.4,
-                    false,
-                )
+                layer_frame(&pal, m.pad * 1.5, m.pad, m.pad * 0.4, m.pad * 0.4)
                 .corner_radius(CornerRadius {
                     nw: 0,
                     ne: 0,

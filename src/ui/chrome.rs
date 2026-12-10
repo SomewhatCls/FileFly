@@ -62,39 +62,8 @@ fn wing_arc_point(apex_x: f32, bottom: f32, r: f32, sx: f32, i: usize) -> egui::
     pos2(c.x - sx * r * a.cos(), c.y + r * a.sin())
 }
 
-/// Horizontal coordinate along the [`FILLET_STEPS`]-segment wing polyline at `y`.
-fn wing_x_at_y(apex_x: f32, bottom: f32, r: f32, sx: f32, y: f32) -> f32 {
-    if r < 0.5 || y <= bottom - r {
-        return apex_x;
-    }
-    if y >= bottom {
-        return apex_x + sx * r;
-    }
-    let mut prev = wing_arc_point(apex_x, bottom, r, sx, 0);
-    for i in 1..=FILLET_STEPS {
-        let next = wing_arc_point(apex_x, bottom, r, sx, i);
-        if y <= next.y || i == FILLET_STEPS {
-            let dy = next.y - prev.y;
-            let t = if dy > 1e-6 { ((y - prev.y) / dy).clamp(0.0, 1.0) } else { 0.0 };
-            return prev.x + (next.x - prev.x) * t;
-        }
-        prev = next;
-    }
-    apex_x + sx * r
-}
-
-/// Horizontal inset from a tab's side edge along a top rounded corner of radius `r` at `y`.
-fn top_corner_dx_at_y(top: f32, r: f32, y: f32) -> f32 {
-    if r < 0.5 || y >= top + r {
-        return 0.0;
-    }
-    if y <= top {
-        return r;
-    }
-    let point = |i: usize| {
-        let a = std::f32::consts::FRAC_PI_2 * i as f32 / FILLET_STEPS as f32;
-        (r * (1.0 - a.sin()), top + r * (1.0 - a.cos()))
-    };
+/// Interpolates `x` along a `y`-monotone [`FILLET_STEPS`]-segment polyline at `y`.
+fn interp_arc_x(y: f32, point: impl Fn(usize) -> (f32, f32)) -> f32 {
     let mut prev = point(0);
     for i in 1..=FILLET_STEPS {
         let next = point(i);
@@ -105,7 +74,35 @@ fn top_corner_dx_at_y(top: f32, r: f32, y: f32) -> f32 {
         }
         prev = next;
     }
-    0.0
+    prev.0
+}
+
+/// Horizontal coordinate along the [`FILLET_STEPS`]-segment wing polyline at `y`.
+fn wing_x_at_y(apex_x: f32, bottom: f32, r: f32, sx: f32, y: f32) -> f32 {
+    if r < 0.5 || y <= bottom - r {
+        return apex_x;
+    }
+    if y >= bottom {
+        return apex_x + sx * r;
+    }
+    interp_arc_x(y, |i| {
+        let p = wing_arc_point(apex_x, bottom, r, sx, i);
+        (p.x, p.y)
+    })
+}
+
+/// Horizontal inset from a tab's side edge along a top rounded corner of radius `r` at `y`.
+fn top_corner_dx_at_y(top: f32, r: f32, y: f32) -> f32 {
+    if r < 0.5 || y >= top + r {
+        return 0.0;
+    }
+    if y <= top {
+        return r;
+    }
+    interp_arc_x(y, |i| {
+        let a = std::f32::consts::FRAC_PI_2 * i as f32 / FILLET_STEPS as f32;
+        (r * (1.0 - a.sin()), top + r * (1.0 - a.cos()))
+    })
 }
 
 /// Builds a single non-overlapping triangle mesh for a tab (rounded top corners of radius `r_top`
@@ -266,7 +263,7 @@ pub(crate) fn tab_mesh(
 
 /// Unfeathered rectangle mesh with only its top-left corner rounded by `r_nw`, so its straight
 /// top, bottom, and right edges tile seamlessly against adjacent pixel-snapped `pal.layer` shapes.
-pub(crate) fn rounded_nw_rect_mesh(rect: Rect, r_nw: f32, color: Color32) -> egui::Mesh {
+fn rounded_nw_rect_mesh(rect: Rect, r_nw: f32, color: Color32) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
     if rect.width() <= 0.0 || rect.height() <= 0.0 || color == Color32::TRANSPARENT {
         return mesh;
@@ -305,22 +302,40 @@ pub(crate) fn rounded_nw_rect_mesh(rect: Rect, r_nw: f32, color: Color32) -> egu
     mesh
 }
 
-/// Band behind the nav/command rows: only its top-left corner can be rounded.
-pub(crate) fn band_frame(pal: &Palette, nw: u8, l: f32, r: f32, t: f32, b: f32) -> egui::Frame {
-    egui::Frame::new()
-        .fill(pal.layer)
-        .corner_radius(CornerRadius {
-            nw: if pal.transparency != TransparencyEffect::None { nw } else { 0 },
-            ne: 0,
-            sw: 0,
-            se: 0,
-        })
-        .inner_margin(Margin {
+/// Top panel behind the nav row: paints an unfeathered pixel-snapped `pal.layer` background with
+/// only its top-left corner rounded by `nw_r` (when transparency is active), so its straight top
+/// and bottom edges tile seamlessly against adjacent `pal.layer` panels and the active tab.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nw_band_panel(
+    ui: &mut Ui,
+    id: &str,
+    pal: &Palette,
+    nw_r: f32,
+    l: f32,
+    r: f32,
+    t: f32,
+    b: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let nw_r = if pal.transparency != TransparencyEffect::None { nw_r } else { 0.0 };
+    let mut bg_slot: Option<(egui::layers::ShapeIdx, egui::Painter)> = None;
+    let panel = egui::Panel::top(id)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().inner_margin(Margin {
             left: l as i8,
             right: r as i8,
             top: t as i8,
             bottom: b as i8,
-        })
+        }))
+        .show(ui, |ui| {
+            let p = ui.painter().with_clip_rect(ui.ctx().content_rect());
+            bg_slot = Some((p.add(egui::Shape::Noop), p));
+            add_contents(ui);
+        });
+    if let Some((idx, painter)) = bg_slot {
+        let rect = panel.response.rect.round_to_pixels(painter.pixels_per_point());
+        painter.set(idx, egui::Shape::mesh(rounded_nw_rect_mesh(rect, nw_r, pal.layer)));
+    }
 }
 
 /// Minimize / maximize-restore / close, drawn with the painter so they stay crisp at any scale.
@@ -632,7 +647,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inactive_tab_mesh_never_overlaps_neighbour_or_inverts() {
+    fn tab_mesh_never_overlaps_neighbour_or_inverts() {
         let rect = Rect::from_min_max(pos2(100.0, 6.0), pos2(220.0, 42.0));
         for gap in [0.0, 2.0, 6.0] {
             for own_wing in [0.0, 6.0] {

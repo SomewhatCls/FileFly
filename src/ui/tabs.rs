@@ -352,22 +352,27 @@ impl Explorer {
                 let ppp = ui.ctx().pixels_per_point();
                 let scroll_l = scroll_rect.left().round_to_pixels(ppp);
                 let scroll_r = scroll_rect.right().round_to_pixels(ppp);
+                let strip_clip = |rect: Rect, min_w: f32| {
+                    if rect.width() < min_w
+                        || rect.right() <= scroll_rect.left()
+                        || rect.left() >= scroll_rect.right()
+                    {
+                        return None;
+                    }
+                    let clipped_left = rect.left() < scroll_rect.left() - 0.5;
+                    let clipped_right = rect.right() > scroll_rect.right() + 0.5;
+                    let clip_x = (
+                        if clipped_left { scroll_l } else { f32::NEG_INFINITY },
+                        if clipped_right { scroll_r } else { f32::INFINITY },
+                    );
+                    Some((rect.round_to_pixels(ppp), clipped_left, clipped_right, clip_x))
+                };
                 let mut bg_shapes: Vec<egui::Shape> = Vec::with_capacity(1 + hovered_tabs.len());
 
                 // Active tab body + concave wings as one unified pixel-snapped mesh, so there is
                 // no internal body/wing seam and its bottom edge meets the nav band bit-for-bit.
                 if let Some((rect, k)) = active_tab_geom {
-                    if rect.width() >= 0.5
-                        && rect.right() > scroll_rect.left()
-                        && rect.left() < scroll_rect.right()
-                    {
-                        let snapped = rect.round_to_pixels(ppp);
-                        let clipped_left = rect.left() < scroll_rect.left() - 0.5;
-                        let clipped_right = rect.right() > scroll_rect.right() + 0.5;
-                        let clip_x = (
-                            if clipped_left { scroll_l } else { f32::NEG_INFINITY },
-                            if clipped_right { scroll_r } else { f32::INFINITY },
-                        );
+                    if let Some((snapped, clipped_left, clipped_right, clip_x)) = strip_clip(rect, 0.5) {
                         let mesh = tab_mesh(
                             snapped,
                             r_tab as f32,
@@ -388,19 +393,9 @@ impl Explorer {
                 // tab, truncated along any neighbouring active tab's edge and wing so transparent
                 // fills never overlap and double-blend.
                 for (i, rect) in hovered_tabs {
-                    if rect.width() < 1.0
-                        || rect.right() <= scroll_rect.left()
-                        || rect.left() >= scroll_rect.right()
-                    {
+                    let Some((snapped, clipped_left, clipped_right, clip_x)) = strip_clip(rect, 1.0) else {
                         continue;
-                    }
-                    let snapped = rect.round_to_pixels(ppp);
-                    let clipped_left = rect.left() < scroll_rect.left() - 0.5;
-                    let clipped_right = rect.right() > scroll_rect.right() + 0.5;
-                    let clip_x = (
-                        if clipped_left { scroll_l } else { f32::NEG_INFINITY },
-                        if clipped_right { scroll_r } else { f32::INFINITY },
-                    );
+                    };
                     // When tab 0 is inactive without left drag space, the nav band below has a
                     // rounded top-left corner starting at tab 0's left edge; omit the left wing
                     // so it does not overhang empty transparent space.

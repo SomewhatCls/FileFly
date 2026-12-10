@@ -157,7 +157,7 @@ impl Explorer {
         // The pane whose header was grabbed this frame: it is dragged like a tab (see `tab_drag_overlay`).
         let mut grabbed: Option<u64> = None;
         let mut tree = self.win.tiles.take();
-        let frame = layer_frame(&pal, m.radius, 0.0, 0.0, 0.0, 0.0, false);
+        let frame = layer_frame(&pal, 0.0, 0.0, 0.0, 0.0);
 
         match tree.as_mut() {
             None => {
