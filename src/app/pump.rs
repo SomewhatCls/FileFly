@@ -71,8 +71,19 @@ impl Explorer {
                                 // list changes. Rebuild now, before anything else touches them
                                 // (deleting a file used to leave an out-of-range index behind).
                                 rebuild_view(t);
+                                if let Some(p) = t.pending_scroll.take() {
+                                    if let Some(pos) =
+                                        t.view.iter().position(|&i| same_path(&t.entries[i].path, &p))
+                                    {
+                                        let actual = t.entries[t.view[pos]].path.clone();
+                                        t.select_only(actual);
+                                        t.scroll_to = Some(pos);
+                                        t.scroll_center = true;
+                                    }
+                                }
                             }
                             Err(e) => {
+                                t.pending_scroll = None;
                                 t.entries.clear();
                                 t.lookup.clear();
                                 t.view.clear();

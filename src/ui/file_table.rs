@@ -600,6 +600,9 @@ pub(crate) fn table_ui(
                         actions.push(Action::NewTabAt(p.clone()));
                         
                     }
+                    if searching_now {
+                        open_containing_menu_item(ui, m, pal, p, actions);
+                    }
                     pin_menu_item(ui, m, pal, p, actions);
                     ui.separator();
                     if menu_item(ui, m, pal, Some("cut"), "Cut", Some("Ctrl+X"), !in_archive && !restoring) {

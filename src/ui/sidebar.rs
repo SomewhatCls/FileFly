@@ -625,6 +625,7 @@ impl Explorer {
                                         {
                                             actions.push(Action::NewTabAt(q.path.clone()));
                                         }
+                                        open_containing_menu_item(ui, &m, &pal, &q.path, actions);
                                         if q.is_dir && archive_of(&q.path).is_none() {
                                             if menu_item(ui, &m, &pal, Some("image"), "Change folder icon…", None, true) {
                                                 actions.push(Action::ChangeFolderIcon(q.path.clone()));

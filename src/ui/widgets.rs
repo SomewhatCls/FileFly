@@ -505,6 +505,28 @@ pub(crate) fn menu_item_tip(
     }
 }
 
+/// Whether `path` sits inside a containing folder (false for drive roots, UNC share roots, `/`,
+/// or bare relative names).
+pub(crate) fn has_containing_folder(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| !parent.as_os_str().is_empty())
+}
+
+/// Context menu entry that navigates to the parent folder of `path` and selects `path`.
+/// Omitted when `path` has no containing folder (e.g. a drive or share root).
+pub(crate) fn open_containing_menu_item(
+    ui: &mut Ui,
+    m: &Metrics,
+    pal: &Palette,
+    path: &Path,
+    actions: &mut Vec<Action>,
+) {
+    if has_containing_folder(path)
+        && menu_item(ui, m, pal, Some("browse"), "Open containing folder", None, true)
+    {
+        actions.push(Action::OpenContaining(path.to_path_buf()));
+    }
+}
+
 /// Gap between a popup menu and the window edge.
 const MENU_PADDING: i8 = 6;
 
@@ -717,3 +739,30 @@ pub(crate) fn window_is_live(ctx: &egui::Context, vid: egui::ViewportId) -> bool
     // Nobody recorded yet (startup): treat as live rather than freeze everything.
     ctx.data(|d| d.get_temp::<egui::ViewportId>(key)).map_or(true, |last| last == vid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_containing_folder_rejects_roots_and_bare_names() {
+        assert!(!has_containing_folder(Path::new("")));
+        assert!(!has_containing_folder(Path::new("bare")));
+        assert!(!has_containing_folder(Path::new("/")));
+        assert!(has_containing_folder(Path::new("/home")));
+        assert!(has_containing_folder(Path::new("/home/user/file.txt")));
+
+        #[cfg(windows)]
+        {
+            assert!(!has_containing_folder(Path::new(r"C:\")));
+            assert!(!has_containing_folder(Path::new("C:")));
+            assert!(!has_containing_folder(Path::new(r"\\?\C:\")));
+            assert!(!has_containing_folder(Path::new(r"\\server\share")));
+            assert!(!has_containing_folder(Path::new(r"\\server\share\")));
+            assert!(has_containing_folder(Path::new(r"C:\Users")));
+            assert!(has_containing_folder(Path::new(r"C:\Users\Alice\file.txt")));
+            assert!(has_containing_folder(Path::new(r"\\server\share\dir")));
+        }
+    }
+}
+

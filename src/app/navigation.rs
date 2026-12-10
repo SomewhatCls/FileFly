@@ -65,11 +65,30 @@ impl Explorer {
             tab.fwd.clear();
         } else if path == tab.dir && tab.trash.is_none() {
             // The Recycle Bin is a view *over* `tab.dir`, so asking for that same folder while in the
-            // bin must leave the bin; otherwise the same folder is simply ignored.
+            // bin must leave the bin; otherwise stay in this folder, exiting any active search first.
             tab.loading = false;
             tab.address = display_path(&path).display().to_string();
+            if tab.searching() {
+                tab.search.clear();
+                tab.view_dirty = true;
+            }
+            if tab.view_dirty {
+                rebuild_view(tab);
+                tab.view_dirty = false;
+            }
             if let Some(p) = select {
-                tab.select_only(p);
+                let found = tab
+                    .view
+                    .iter()
+                    .position(|&i| same_path(&tab.entries[i].path, &p))
+                    .map(|pos| (pos, tab.entries[tab.view[pos]].path.clone()));
+                if let Some((pos, actual)) = found {
+                    tab.select_only(actual);
+                    tab.scroll_to = Some(pos);
+                    tab.scroll_center = true;
+                } else {
+                    tab.select_only(p);
+                }
             }
             return;
         } else {
@@ -79,7 +98,9 @@ impl Explorer {
         }
         self.set_dir(ti, path);
         if let Some(p) = select {
-            self.win.tabs[ti].select_only(p);
+            let tab = &mut self.win.tabs[ti];
+            tab.select_only(p.clone());
+            tab.pending_scroll = Some(p);
         }
     }
 
@@ -116,6 +137,7 @@ impl Explorer {
         tab.search.clear();
         tab.clear_selection();
         tab.rename = None;
+        tab.pending_scroll = None;
         tab.editing_addr = false;
         tab.view_dirty = true;
         match page {
@@ -145,6 +167,7 @@ impl Explorer {
         tab.search.clear();
         tab.clear_selection();
         tab.rename = None;
+        tab.pending_scroll = None;
         tab.editing_addr = false;
         tab.trash = None;
         tab.page = None;
