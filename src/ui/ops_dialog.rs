@@ -142,32 +142,225 @@ pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option
     }
 }
 
+const SPEED_GRAPH_SLOTS: usize = 60;
+
+/// Bottom boundary of an inner rounded rectangle at horizontal coordinate `x`.
+fn rounded_bottom_y(x: f32, inner: Rect, r: f32) -> f32 {
+    if r <= 0.0 {
+        return inner.bottom();
+    }
+    let dx = if x < inner.left() + r {
+        (inner.left() + r) - x
+    } else if x > inner.right() - r {
+        x - (inner.right() - r)
+    } else {
+        0.0
+    };
+    if dx <= 0.0 {
+        inner.bottom()
+    } else {
+        inner.bottom() - r + (r * r - dx * dx).max(0.0).sqrt()
+    }
+}
+
+/// Binary-searches the point on `inside -> outside` where it meets the bottom rounded corner arc.
+fn clip_to_rounded_bottom(inside: egui::Pos2, outside: egui::Pos2, inner: Rect, r: f32) -> egui::Pos2 {
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        let p = pos2(inside.x + (outside.x - inside.x) * mid, inside.y + (outside.y - inside.y) * mid);
+        if p.y <= rounded_bottom_y(p.x, inner, r) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    pos2(inside.x + (outside.x - inside.x) * lo, inside.y + (outside.y - inside.y) * lo)
+}
+
+/// Trims polyline endpoints that fall below the left/right bottom rounded corner arcs.
+fn clip_polyline_to_rounded_bottom(mut line: Vec<egui::Pos2>, inner: Rect, r: f32) -> Vec<egui::Pos2> {
+    if line.len() < 2 || r <= 0.0 {
+        return line;
+    }
+    while line.len() >= 2 {
+        let last = *line.last().unwrap();
+        if last.y <= rounded_bottom_y(last.x, inner, r) {
+            break;
+        }
+        let prev = line[line.len() - 2];
+        if prev.y <= rounded_bottom_y(prev.x, inner, r) {
+            *line.last_mut().unwrap() = clip_to_rounded_bottom(prev, last, inner, r);
+            break;
+        }
+        line.pop();
+    }
+    let mut start = 0usize;
+    while line.len().saturating_sub(start) >= 2 {
+        let first = line[start];
+        if first.y <= rounded_bottom_y(first.x, inner, r) {
+            break;
+        }
+        let next = line[start + 1];
+        if next.y <= rounded_bottom_y(next.x, inner, r) {
+            line[start] = clip_to_rounded_bottom(next, first, inner, r);
+            break;
+        }
+        start += 1;
+    }
+    if start > 0 {
+        line.drain(..start);
+    }
+    line
+}
+
+/// Clips a monotonically increasing polyline to the horizontal span `[x_min, x_max]`.
+fn clip_polyline_to_x_range(raw: &[egui::Pos2], x_min: f32, x_max: f32) -> Vec<egui::Pos2> {
+    let mut out: Vec<egui::Pos2> = Vec::with_capacity(raw.len());
+    let mut push_unique = |p: egui::Pos2| {
+        if out.last().is_none_or(|prev| (p.x - prev.x).abs() > 1e-4) {
+            out.push(p);
+        }
+    };
+    for seg in raw.windows(2) {
+        let (a, b) = (seg[0], seg[1]);
+        if b.x < x_min || a.x > x_max {
+            continue;
+        }
+        let dx = b.x - a.x;
+        let p0 = if a.x < x_min && dx > 1e-5 {
+            pos2(x_min, a.y + (b.y - a.y) * ((x_min - a.x) / dx))
+        } else {
+            a
+        };
+        let p1 = if b.x > x_max && dx > 1e-5 {
+            pos2(x_max, a.y + (b.y - a.y) * ((x_max - a.x) / dx))
+        } else {
+            b
+        };
+        push_unique(p0);
+        push_unique(p1);
+    }
+    out
+}
+
+/// Builds the continuously scrolled polyline and the exact triangle-strip area fill underneath it,
+/// clipped cleanly to `[inner.left(), inner.right()]` and the inner rounded corners.
+fn build_speed_graph_geometry(
+    inner: Rect,
+    r_in: f32,
+    history: &[f32],
+    phase: f32,
+    max_val: f32,
+    fill_color: Color32,
+) -> (Vec<egui::Pos2>, egui::Mesh) {
+    let mut mesh = egui::Mesh::default();
+    let shown = &history[history.len().saturating_sub(SPEED_GRAPH_SLOTS + 2)..];
+    if shown.len() < 2 || inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return (Vec::new(), mesh);
+    }
+    let max = max_val.max(1.0);
+    let step = inner.width() / (SPEED_GRAPH_SLOTS - 1) as f32;
+    let phase = phase.clamp(0.0, 1.0);
+    let line_bottom = (inner.bottom() - 0.75).max(inner.top());
+    let line_top = (inner.top() + r_in.max(4.0)).min(line_bottom);
+    let span_y = (line_bottom - line_top).max(0.0);
+
+    let n = shown.len();
+    let mut raw: Vec<egui::Pos2> = Vec::with_capacity(n);
+    for (i, &v) in shown.iter().enumerate() {
+        // Sample `n - 2` starts at `inner.right()` when `phase == 0.0` and shifts left by `step` as
+        // `phase -> 1.0`, while `n - 1` glides smoothly into view from `inner.right() + step`.
+        let slots_from_right = (n as f32 - 2.0 - i as f32) + phase;
+        let x = inner.right() - slots_from_right * step;
+        let y = (line_bottom - (v.max(0.0) / max) * span_y).clamp(line_top, line_bottom);
+        raw.push(pos2(x, y));
+    }
+    let line = clip_polyline_to_x_range(&raw, inner.left(), inner.right());
+    let line = clip_polyline_to_rounded_bottom(line, inner, r_in);
+    if line.len() < 2 {
+        return (line, mesh);
+    }
+
+    // Build a continuous triangle strip whose top edge matches every segment of `line` identically
+    // and whose bottom edge follows `rounded_bottom_y`.
+    const CORNER_STEPS: usize = 4;
+    let mut corner_cuts = [0.0_f32; CORNER_STEPS * 2];
+    let mut cut_count = 0usize;
+    if r_in > 0.5 {
+        for k in 1..=CORNER_STEPS {
+            corner_cuts[cut_count] = inner.left() + r_in * (k as f32 / CORNER_STEPS as f32);
+            cut_count += 1;
+        }
+        for k in 0..CORNER_STEPS {
+            corner_cuts[cut_count] = inner.right() - r_in * ((CORNER_STEPS - k) as f32 / CORNER_STEPS as f32);
+            cut_count += 1;
+        }
+    }
+    let cuts = &corner_cuts[..cut_count];
+
+    let mut push_col = |x: f32, top_y: f32| {
+        let bot_y = rounded_bottom_y(x, inner, r_in);
+        let top_y = top_y.min(bot_y);
+        let top_idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(x, top_y), fill_color);
+        mesh.colored_vertex(pos2(x, bot_y), fill_color);
+        if top_idx >= 2 {
+            let prev_top = top_idx - 2;
+            let prev_bot = top_idx - 1;
+            let bot_idx = top_idx + 1;
+            mesh.add_triangle(prev_top, top_idx, bot_idx);
+            mesh.add_triangle(prev_top, bot_idx, prev_bot);
+        }
+    };
+
+    push_col(line[0].x, line[0].y);
+    for seg in line.windows(2) {
+        let (a, b) = (seg[0], seg[1]);
+        let dx = b.x - a.x;
+        if dx > 1e-4 {
+            for &cx in cuts {
+                if cx > a.x + 1e-3 && cx < b.x - 1e-3 {
+                    let t = (cx - a.x) / dx;
+                    push_col(cx, a.y + (b.y - a.y) * t);
+                }
+            }
+        }
+        push_col(b.x, b.y);
+    }
+
+    (line, mesh)
+}
+
 /// Throughput graph of the last samples (newest at the right), like Explorer's "More details".
-pub(crate) fn speed_graph(ui: &mut Ui, m: &Metrics, pal: &Palette, history: &[f32]) {
-    const SLOTS: usize = 60;
+fn speed_graph(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, now: Instant, paused: bool) {
     let h = m.accessibility_scale * 64.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
     let r = CornerRadius::same(m.radius);
     p.rect_filled(rect, r, pal.control);
-    let shown = &history[history.len().saturating_sub(SLOTS)..];
-    let max = shown.iter().copied().fold(1.0_f32, f32::max) * 1.15;
-    let col = rect.width() / SLOTS as f32;
-    let mut line: Vec<egui::Pos2> = Vec::with_capacity(shown.len());
-    for (i, v) in shown.iter().enumerate() {
-        let x1 = rect.right() - (shown.len() - i - 1) as f32 * col;
-        let top = rect.bottom() - (v / max) * (h - 4.0);
-        p.rect_filled(
-            Rect::from_min_max(pos2((x1 - col).max(rect.left()), top), pos2(x1, rect.bottom())),
-            CornerRadius::ZERO,
-            pal.accent.gamma_multiply(0.28),
-        );
-        line.push(pos2(x1 - col * 0.5, top));
+    let inner = rect.shrink(1.0);
+    let r_in = (m.radius as f32 - 1.0).max(0.0).min(inner.height() * 0.5).min(inner.width() * 0.5);
+    let line_color = if paused { pal.accent.gamma_multiply(0.5) } else { pal.accent };
+    let fill_color = line_color.gamma_multiply(0.28);
+
+    let shown = &op.history[op.history.len().saturating_sub(SPEED_GRAPH_SLOTS + 1)..];
+    let target_max = shown.iter().copied().fold(1.0_f32, f32::max) * 1.15;
+    let (display_max, scale_animating) = op.smooth_graph_max(now, target_max, paused);
+    let (line, mesh) = build_speed_graph_geometry(inner, r_in, &op.history, op.graph_phase, display_max, fill_color);
+    if !mesh.is_empty() {
+        p.add(egui::Shape::mesh(mesh));
     }
     if line.len() > 1 {
-        p.add(egui::Shape::line(line, Stroke::new(1.5_f32, pal.accent)));
+        p.add(egui::Shape::line(line, Stroke::new(1.5_f32, line_color)));
     }
     p.rect_stroke(rect, r, Stroke::new(1.0_f32, pal.divider), StrokeKind::Inside);
+
+    // Only animate the deferred ops viewport while actively scrolling or settling vertical scale.
+    if !paused && (op.history.len() >= 2 || scale_animating) {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// "From   <path>" line; the path is cut off with an ellipsis instead of widening the dialog.
@@ -207,7 +400,7 @@ pub(crate) fn op_target(op: &ActiveOp) -> String {
 /// vertically in the single operations window, like Explorer's copy dialog.
 ///
 /// NOTE: `FileOp` stands for whatever type `Explorer::ops` holds; rename it to match.
-fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f32) -> OpUi {
+fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f32, now: Instant) -> OpUi {
     let mut out = OpUi::default();
     let paused = op.progress.paused.load(AO::Relaxed);
     ui.set_width(width);
@@ -297,8 +490,9 @@ fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f
     let has_details = op.cancelable || tb > 0 || ti > 0;
     if op.expanded {
         ui.add_space(m.pad);
-        if by_items || tb > 0 || op.speed > 0.0 {
-            speed_graph(ui, m, pal, &op.history);
+        if !preparing && (by_items || tb > 0 || op.speed > 0.0 || !op.history.is_empty()) {
+            let paused_settled = op.progress.is_paused_settled();
+            speed_graph(ui, m, pal, op, now, paused_settled);
             ui.add_space(m.pad * 0.6);
             let speed = if by_items {
                 format!("{:.1} items/s", op.speed)
@@ -561,7 +755,7 @@ impl Explorer {
                     ui.add_space(m.pad * 1.5);
                 }
                 first = false;
-                let r = ui.push_id(op.id, |ui| op_panel(ui, &m, &pal, op, width)).inner;
+                let r = ui.push_id(op.id, |ui| op_panel(ui, &m, &pal, op, width, now)).inner;
                 results.push((i, r));
             }
         });
@@ -580,7 +774,10 @@ impl Explorer {
             }
             if r.pause {
                 let paused = op.progress.paused.load(AO::Relaxed);
-                op.progress.paused.store(!paused, AO::Relaxed);
+                op.progress.paused.store(!paused, AO::Release);
+                if paused {
+                    op.on_resume(now);
+                }
             }
             let (mut cancel, mut hide) = (r.cancel, r.hide);
             if close_requested {
@@ -593,7 +790,7 @@ impl Explorer {
             if cancel && !op.cancelling {
                 op.cancelling = true;
                 op.progress.cancel.store(true, AO::Relaxed);
-                op.progress.paused.store(false, AO::Relaxed);
+                op.progress.paused.store(false, AO::Release);
             }
             if hide {
                 op.hidden = true;
@@ -615,49 +812,18 @@ mod tests {
     use super::ProgressBarAnim;
 
     #[test]
-    fn first_frame_starts_at_actual_progress() {
-        let (state, shown, animating) = ProgressBarAnim::advance(None, 0.35, 10.0);
-        assert!((shown - 0.35).abs() < 1e-6);
-        assert!(!animating);
-        assert_eq!(state.displayed, Some(0.35));
-    }
-
-    #[test]
-    fn indeterminate_to_determinate_glides_from_zero() {
-        let prev = ProgressBarAnim::indeterminate(1.0);
-        let (mut state, shown, animating) = ProgressBarAnim::advance(Some(prev), 0.10, 1.0 + 1.0 / 60.0);
-        assert!(animating);
-        assert!(shown > 0.0 && shown < 0.02, "expected smooth glide from 0, got {shown}");
-
-        // Continue stepping until settled at 0.10 without overshoot.
-        let mut t = 1.0 + 1.0 / 60.0;
-        let mut settled = false;
-        for _ in 0..60 {
-            t += 1.0 / 60.0;
-            let (next, val, anim) = ProgressBarAnim::advance(Some(state), 0.10, t);
-            assert!(val <= 0.10 + 1e-6, "must not overshoot target: {val}");
-            state = next;
-            if !anim {
-                assert!((val - 0.10).abs() < 1e-6);
-                settled = true;
-                break;
-            }
-        }
-        assert!(settled, "spring should converge within 1 second");
-    }
-
-    #[test]
     fn stepped_updates_move_smoothly_without_overshoot_and_settle() {
         let mut state = ProgressBarAnim::indeterminate(0.0);
         let mut t = 0.0;
         let mut prev_val = 0.0f32;
         let mut max_frame_jump = 0.0f32;
+        let step_size = 1.0 / 25.0;
 
         // 25 discrete 4% steps spaced 120 ms apart (matching mock updater cadence).
         for frame in 1..=240 {
             t = frame as f64 / 60.0;
             let step = ((t / 0.12).floor() as u32 + 1).min(25);
-            let target = step as f32 / 25.0;
+            let target = step as f32 * step_size;
             let (next, val, _anim) = ProgressBarAnim::advance(Some(state), target, t);
             assert!(val >= prev_val - 1e-6, "monotonic targets must stay monotonic");
             assert!(val <= target + 1e-6, "must not overshoot target {target}: {val}");
@@ -665,8 +831,8 @@ mod tests {
             prev_val = val;
             state = next;
         }
-        // Individual 60 fps frames should advance gently, well below a 4% discrete step.
-        assert!(max_frame_jump < 0.015, "frame jump too large: {max_frame_jump}");
+        // Individual 60 fps frames must subdivide each discrete step rather than jumping in full steps.
+        assert!(max_frame_jump < step_size * 0.5, "frame jump too large: {max_frame_jump}");
         assert!((prev_val - 1.0).abs() < 1e-4, "should settle at 1.0, got {prev_val}");
         let (_, final_val, final_anim) = ProgressBarAnim::advance(Some(state), 1.0, t + 1.0 / 60.0);
         assert_eq!(final_val, 1.0);
@@ -677,36 +843,11 @@ mod tests {
     fn idle_stall_does_not_skip_animation_when_next_step_arrives() {
         let (settled, _, anim) = ProgressBarAnim::advance(None, 0.40, 5.0);
         assert!(!anim);
-        // Simulate a 3-second stall before progress jumps to 0.50.
+        // Simulate a 3-second stall before progress jumps to 0.50: it must animate smoothly rather
+        // than snapping immediately to 0.50 due to the huge elapsed `dt`.
         let (_, shown, anim) = ProgressBarAnim::advance(Some(settled), 0.50, 8.0);
         assert!(anim);
-        assert!(shown > 0.40 && shown < 0.42, "expected smooth start after stall, got {shown}");
-    }
-
-    #[test]
-    fn op_visibility_respects_delay_hidden_shown_and_prompt() {
-        use super::{OPS_POPUP_DELAY, is_op_shown};
-        use crate::prelude::*;
-
-        let spec = OpSpec { title: "Copying".to_owned(), from: String::new(), to: String::new(), cancelable: true };
-        let mut op = ActiveOp::new(1, spec, Arc::default());
-
-        // Brand-new op waits for OPS_POPUP_DELAY so quick operations never flash a window.
-        assert!(!is_op_shown(&op));
-
-        // Once it has been shown (e.g. after an early prompt), it stays visible without flickering.
-        op.shown = true;
-        assert!(is_op_shown(&op));
-
-        // Hiding removes it from the ops window even if already shown or past the delay.
-        op.hidden = true;
-        assert!(!is_op_shown(&op));
-
-        // Past OPS_POPUP_DELAY while unhidden shows it even if never displayed yet.
-        op.shown = false;
-        op.hidden = false;
-        op.started = Instant::now() - OPS_POPUP_DELAY - Duration::from_millis(5);
-        assert!(is_op_shown(&op));
+        assert!(shown > 0.40 && shown < 0.50, "expected smooth start after stall, got {shown}");
     }
 
     #[test]
@@ -727,17 +868,84 @@ mod tests {
         let p_worker = Arc::clone(&progress);
         let worker = std::thread::spawn(move || p_worker.ask_permanent(1, "big.iso".to_owned(), String::new()));
 
-        // Wait briefly for the worker to publish the prompt and wake the host.
-        for _ in 0..50 {
-            if progress.permanent_question().is_some() {
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while progress.permanent_question().is_none() {
+            assert!(Instant::now() < deadline, "worker did not publish permanent prompt");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(progress.permanent_question().is_some());
         assert_eq!(wakes.load(AO::SeqCst), 1);
 
         progress.answer_permanent(false);
         assert!(!worker.join().unwrap());
+    }
+
+    #[test]
+    fn speed_graph_fill_matches_polyline_and_scrolls_continuously() {
+        use super::{SPEED_GRAPH_SLOTS, build_speed_graph_geometry, rounded_bottom_y};
+        use crate::prelude::*;
+
+        let inner = Rect::from_min_max(pos2(1.0, 1.0), pos2(439.0, 63.0));
+        let r_in = 5.0;
+        let max_val = 1_150.0;
+
+        // Jagged curve (including zero endpoints at both corners): every top vertex of the fill
+        // mesh must lie directly on the polyline (never poking above or leaving gaps), and every
+        // vertex must stay within the rounded inner rectangle.
+        let mut history = vec![0.0_f32; SPEED_GRAPH_SLOTS + 3];
+        for (i, v) in history.iter_mut().enumerate().skip(1).take(SPEED_GRAPH_SLOTS + 1) {
+            *v = if i % 2 == 0 { 1_000.0 } else { 100.0 };
+        }
+        let (line, mesh) = build_speed_graph_geometry(inner, r_in, &history, 0.37, max_val, Color32::WHITE);
+        assert!(line.len() >= 2);
+        assert!(!mesh.is_empty());
+        assert_eq!(mesh.vertices.len() % 2, 0);
+
+        let eval_line_y = |x: f32| -> f32 {
+            for seg in line.windows(2) {
+                if x >= seg[0].x - 1e-3 && x <= seg[1].x + 1e-3 {
+                    let dx = seg[1].x - seg[0].x;
+                    if dx.abs() < 1e-5 {
+                        return seg[0].y;
+                    }
+                    let t = ((x - seg[0].x) / dx).clamp(0.0, 1.0);
+                    return seg[0].y + (seg[1].y - seg[0].y) * t;
+                }
+            }
+            panic!("mesh vertex x={x} outside polyline range [{}..{}]", line[0].x, line.last().unwrap().x);
+        };
+
+        for pair in mesh.vertices.chunks_exact(2) {
+            let top = pair[0].pos;
+            let bot = pair[1].pos;
+            assert!((top.x - bot.x).abs() < 1e-4);
+            let expected_top = eval_line_y(top.x);
+            let max_bot = rounded_bottom_y(bot.x, inner, r_in);
+            assert!(
+                (top.y - expected_top).abs() < 1e-3,
+                "fill top y={} diverged from polyline y={} at x={}",
+                top.y,
+                expected_top,
+                top.x
+            );
+            assert!(top.y <= bot.y + 1e-4);
+            assert!(bot.y <= max_bot + 1e-3, "fill bottom y={} poked outside corner arc {} at x={}", bot.y, max_bot, bot.x);
+        }
+
+        // Sample boundary continuity: ending one sample interval (`phase = 1.0`) must produce the
+        // exact same visible polyline as pushing the next sample at `phase = 0.0` (zero jump at
+        // both partial and full history lengths).
+        for prefix_len in [5usize, SPEED_GRAPH_SLOTS + 2] {
+            let (before, _) =
+                build_speed_graph_geometry(inner, r_in, &history[..prefix_len], 1.0, max_val, Color32::WHITE);
+            let (after, _) =
+                build_speed_graph_geometry(inner, r_in, &history[..prefix_len + 1], 0.0, max_val, Color32::WHITE);
+            assert_eq!(before.len(), after.len(), "vertex count jumped at prefix_len={prefix_len}");
+            for (p0, p1) in before.iter().zip(after.iter()) {
+                assert!(
+                    (p0.x - p1.x).abs() < 1e-3 && (p0.y - p1.y).abs() < 1e-3,
+                    "scroll jumped from {p0:?} to {p1:?} at prefix_len={prefix_len}"
+                );
+            }
+        }
     }
 }

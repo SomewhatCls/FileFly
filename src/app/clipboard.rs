@@ -38,6 +38,7 @@ impl Explorer {
             // Size of every item (copies only), so a skipped item can take its share back out.
             let mut sizes: Vec<u64> = vec![0; n];
             if !cut {
+                let _worker = prog.enter_worker();
                 // Measure first, so the bar and the time estimate are real from the start.
                 // (A move is mostly renames; its copy sizes are added only where one is needed.)
                 prog.preparing.store(true, AO::Relaxed);
@@ -70,59 +71,72 @@ impl Explorer {
             let prog = &*prog;
             std::thread::scope(|sc| {
                 for _ in 0..PASTE_WORKERS.min(n).max(1) {
-                    sc.spawn(|| loop {
-                        let idx = {
-                            let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if prog.cancelled() {
-                                    g.clear();
-                                    cv.notify_all();
-                                    return;
+                    sc.spawn(|| {
+                        let _worker = prog.enter_worker();
+                        loop {
+                            if prog.checkpoint().is_err() {
+                                let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                g.clear();
+                                cv.notify_all();
+                                return;
+                            }
+                            let idx = {
+                                let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if prog.cancelled() {
+                                        g.clear();
+                                        cv.notify_all();
+                                        return;
+                                    }
+                                    if prog.paused.load(AO::Acquire) {
+                                        break None;
+                                    }
+                                    if g.is_empty() {
+                                        return;
+                                    }
+                                    // CHANGED: the registry decides (it also covers earlier items of this operation)
+                                    let pick = (0..g.len()).find(|&k| tk.may_start(g[k], &items[g[k]]));
+                                    if let Some(idx) = pick.and_then(|k| g.remove(k)) {
+                                        break Some(idx);
+                                    }
+                                    g = cv.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
                                 }
-                                if g.is_empty() {
-                                    return;
+                            };
+                            let Some(idx) = idx else { continue };
+                            let it = &items[idx];
+                            let id = idx as u64 + 1;
+                            let name = it
+                                .dst
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            prog.begin_item(id, &name);
+                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paste_one(it, cut, prog)))
+                                .unwrap_or_else(|_| Pasted::Failed(format!("Could not paste “{name}”: unexpected failure")));
+                            let (done_by_it, total_by_it) = prog.end_item(id);
+                            let denied = matches!(outcome, Pasted::Denied(_));
+                            match outcome {
+                                Pasted::Done => {
+                                    prog.done_items.fetch_add(1, AO::Relaxed);
                                 }
-                                // CHANGED: the registry decides (it also covers earlier items of this operation)
-                                let pick = (0..g.len()).find(|&k| tk.may_start(g[k], &items[g[k]]));
-                                if let Some(idx) = pick.and_then(|k| g.remove(k)) {
-                                    break idx;
+                                Pasted::Failed(e) | Pasted::Denied(e) => {
+                                    errors.lock().unwrap_or_else(|e| e.into_inner()).push((idx, e, denied));
+                                    prog.done_items.fetch_add(1, AO::Relaxed);
                                 }
-                                g = cv.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+                                Pasted::Stopped if prog.cancelled() => {} // the whole operation was cancelled
+                                Pasted::Stopped => {
+                                    // Only this item was cancelled: its partial copy is gone, so its bytes
+                                    // no longer count towards the bar, and the others carry on.
+                                    prog.forgo(done_by_it, sizes[idx] + total_by_it);
+                                    prog.done_items.fetch_add(1, AO::Relaxed);
+                                }
                             }
-                        };
-                        let it = &items[idx];
-                        let id = idx as u64 + 1;
-                        let name = it
-                            .dst
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        prog.begin_item(id, &name);
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paste_one(it, cut, prog)))
-                            .unwrap_or_else(|_| Pasted::Failed(format!("Could not paste “{name}”: unexpected failure")));
-                        let (done_by_it, total_by_it) = prog.end_item(id);
-                        let denied = matches!(outcome, Pasted::Denied(_));
-                        match outcome {
-                            Pasted::Done => {
-                                prog.done_items.fetch_add(1, AO::Relaxed);
-                            }
-                            Pasted::Failed(e) | Pasted::Denied(e) => {
-                                errors.lock().unwrap_or_else(|e| e.into_inner()).push((idx, e, denied));
-                                prog.done_items.fetch_add(1, AO::Relaxed);
-                            }
-                            Pasted::Stopped if prog.cancelled() => {} // the whole operation was cancelled
-                            Pasted::Stopped => {
-                                // Only this item was cancelled: its partial copy is gone, so its bytes
-                                // no longer count towards the bar, and the others carry on.
-                                prog.forgo(done_by_it, sizes[idx] + total_by_it);
-                                prog.done_items.fetch_add(1, AO::Relaxed);
-                            }
+                            // CHANGED: leave the registry, then wake the workers of this operation. Taking the queue
+                            // lock before notifying means a worker that just decided to wait cannot miss this.
+                            tk.finish(idx);
+                            let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            cv.notify_all();
                         }
-                        // CHANGED: leave the registry, then wake the workers of this operation. Taking the queue
-                        // lock before notifying means a worker that just decided to wait cannot miss this.
-                        tk.finish(idx);
-                        let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        cv.notify_all();
                     });
                 }
             });
