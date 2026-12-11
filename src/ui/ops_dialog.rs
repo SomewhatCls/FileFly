@@ -2,27 +2,125 @@
 
 use crate::prelude::*;
 
-/// Thin rounded progress bar; when the amount of work isn't known, a blob of slime that runs from
-/// left to right: the head shoots ahead and stretches it, the tail sticks, then snaps up to the
-/// head and the blob is swallowed by the right edge, while the next one oozes out of the left.
-pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option<f32>, paused: bool) {
+/// Per-bar animation state stored in egui temp data so determinate progress bars glide smoothly
+/// between discrete progress updates instead of jumping in steps.
+#[derive(Clone, Copy)]
+struct ProgressBarAnim {
+    /// Currently displayed fraction in `0.0..=1.0`, or `None` when the previous frame was
+    /// indeterminate (so transitioning from indeterminate to determinate glides in from `0.0`).
+    displayed: Option<f32>,
+    /// Current velocity (fraction/sec) for the critically damped spring.
+    vel: f32,
+    /// `ui.input(|i| i.time)` from the previous frame this bar was painted.
+    last_time: f64,
+    /// Whether the bar was actively animating on the previous frame.
+    animating: bool,
+}
+
+impl ProgressBarAnim {
+    /// Natural frequency (rad/s) of the critically damped spring. Blends periodic updates into
+    /// continuous C1-smooth motion without overshoot while settling in ~300 ms.
+    const OMEGA: f32 = 15.0;
+    /// Settle threshold in fraction units (sub-pixel on a 440 px bar) and velocity.
+    const POS_EPS: f32 = 0.0005;
+    const VEL_EPS: f32 = 0.001;
+    /// Clamp per-frame integration while animating so a UI hitch doesn't cause a sudden jump.
+    const MAX_DT: f64 = 0.1;
+    /// Maximum initial step when waking from an idle/settled state so a stall never skips animation.
+    const IDLE_STEP_DT: f64 = 1.0 / 60.0;
+
+    fn indeterminate(now: f64) -> Self {
+        Self { displayed: None, vel: 0.0, last_time: now, animating: true }
+    }
+
+    /// Advances the displayed fraction toward `target` at timestamp `now`.
+    /// Returns `(next_state, displayed_fraction, is_animating)`.
+    fn advance(prev: Option<Self>, target: f32, now: f64) -> (Self, f32, bool) {
+        let target = target.clamp(0.0, 1.0);
+        let Some(p) = prev else {
+            // First frame this bar appears: start at the actual fraction instead of sweeping from 0.
+            return (
+                Self { displayed: Some(target), vel: 0.0, last_time: now, animating: false },
+                target,
+                false,
+            );
+        };
+
+        let raw_dt = (now - p.last_time).max(0.0);
+        let max_dt = if p.animating { Self::MAX_DT } else { Self::IDLE_STEP_DT };
+        let dt = raw_dt.min(max_dt) as f32;
+        let (mut pos, mut vel) = match p.displayed {
+            Some(d) => (d, p.vel),
+            // Transitioning directly from indeterminate -> determinate: glide out from 0.
+            None => (0.0, 0.0),
+        };
+
+        if dt > 0.0 {
+            // Exact analytical step of a critically damped spring: x'' + 2*w*x' + w^2*(x - target) = 0.
+            let w = Self::OMEGA;
+            let x0 = pos - target;
+            let e = (-w * dt).exp();
+            pos = target + (x0 + (vel + w * x0) * dt) * e;
+            vel = (vel - w * (vel + w * x0) * dt) * e;
+            if pos < 0.0 {
+                pos = 0.0;
+                if vel < 0.0 {
+                    vel = 0.0;
+                }
+            } else if pos > 1.0 {
+                pos = 1.0;
+                if vel > 0.0 {
+                    vel = 0.0;
+                }
+            }
+        }
+
+        let settled = (target - pos).abs() < Self::POS_EPS && vel.abs() < Self::VEL_EPS;
+        if settled {
+            pos = target;
+            vel = 0.0;
+        }
+        let animating = !settled;
+        (
+            Self { displayed: Some(pos), vel, last_time: now, animating },
+            pos,
+            animating,
+        )
+    }
+}
+
+/// Thin rounded progress bar; determinate values glide smoothly toward `frac`, and when the amount
+/// of work isn't known, a blob of slime runs from left to right: the head shoots ahead and stretches
+/// it, the tail sticks, then snaps up to the head and the blob is swallowed by the right edge, while
+/// the next one oozes out of the left.
+///
+/// Requests a repaint on the current viewport while animating and returns `true` so immediate-viewport
+/// hosts (like `ui_ops`) can also keep their parent viewport repainting.
+pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option<f32>, paused: bool) -> bool {
     let h = m.accessibility_scale * 6.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let anim_id = Id::unique(("progress_bar_anim", ui.ctx().viewport_id(), resp.id));
+    let now = ui.input(|i| i.time);
     let r = CornerRadius::same((h * 0.5) as u8);
     let p = ui.painter_at(rect);
     p.rect_filled(rect, r, pal.divider);
     let fill = if paused { pal.accent.gamma_multiply(0.5) } else { pal.accent };
-    match frac {
+    let animating = match frac {
         Some(f) => {
-            let w = (rect.width() * f.clamp(0.0, 1.0)).max(if f > 0.0 { h } else { 0.0 });
+            let prev = ui.ctx().data(|d| d.get_temp::<ProgressBarAnim>(anim_id));
+            let (next, shown, animating) = ProgressBarAnim::advance(prev, f, now);
+            ui.ctx().data_mut(|d| d.insert_temp(anim_id, next));
+            let w = (rect.width() * shown).max(if shown > 0.0 { h } else { 0.0 });
             if w > 0.0 {
                 p.rect_filled(Rect::from_min_size(rect.min, vec2(w, h)), r, fill);
             }
+            animating
         }
         None => {
+            ui.ctx().data_mut(|d| d.insert_temp(anim_id, ProgressBarAnim::indeterminate(now)));
             const PASS_SECS: f64 = 1.1;
             const STICK: f32 = 2.4; // how long the tail clings, and how hard the head pulls away
-            let u = (ui.input(|i| i.time) / PASS_SECS).fract() as f32;
+            let u = (now / PASS_SECS).fract() as f32;
             // The blob runs from just outside the left edge to just outside the right one (the
             // bar clips it, so it feeds in at the right edge and comes out of the left one again).
             let travel = rect.width() + h;
@@ -37,8 +135,13 @@ pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option
                 pos2(rect.left() + b, rect.center().y + th * 0.5),
             );
             p.rect_filled(seg, CornerRadius::same((th * 0.5).ceil() as u8), fill);
+            true
         }
+    };
+    if animating {
+        ui.ctx().request_repaint();
     }
+    animating
 }
 
 /// Throughput graph of the last samples (newest at the right), like Explorer's "More details".
@@ -86,6 +189,7 @@ struct OpUi {
     hide: bool,
     pause: bool,
     more: bool,
+    animating: bool,
     skip: Vec<u64>,
     /// The answer to "delete permanently?": Some(true) = delete, Some(false) = cancel.
     perm: Option<bool>,
@@ -131,7 +235,7 @@ fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f
     ui.add_space(m.pad * 0.3);
     ui.label(RichText::new(headline).size(m.font * 1.05));
     ui.add_space(m.pad * 0.6);
-    progress_bar(ui, m, pal, frac, paused);
+    out.animating = progress_bar(ui, m, pal, frac, paused);
     // Running total under the bar: bytes done of total, or items done of total.
     let (tb, db, ti, di) = (
         op.progress.total_bytes.load(AO::Relaxed),
@@ -318,7 +422,7 @@ impl Explorer {
                 || (!op.hidden && op.started.elapsed() >= Duration::from_millis(500))
         };
         let mut shown = 0usize;
-        let mut animating = false; // a bar of unknown length is on screen
+        let mut animating = false;
         let mut first_title = String::new();
         let mut any_cancelable = false;
         for op in self.core.ops.iter_mut().filter(|o| is_shown(o)) {
@@ -333,11 +437,6 @@ impl Explorer {
         if shown == 0 {
             forget_tool_window(&ctx, "file-ops");
             return;
-        }
-        // The window is drawn as part of this frame, so the 100 ms above would make the animation
-        // run at 10 fps. While it is on screen it gets a frame per refresh instead.
-        if animating {
-            self.win.ui.request_repaint_after(Duration::from_millis(16));
         }
 
         let title = if shown == 1 { first_title } else { format!("{shown} operations") };
@@ -367,10 +466,17 @@ impl Explorer {
                     ui.add_space(m.pad * 1.5);
                 }
                 first = false;
-                let r = op_panel(ui, &m, &pal, op, width);
+                let r = ui.push_id(op.id, |ui| op_panel(ui, &m, &pal, op, width)).inner;
+                animating |= r.animating;
                 results.push((i, r));
             }
         });
+        // The tool window is an immediate viewport drawn as part of the parent frame, so while any
+        // bar is animating (indeterminate or smoothly interpolating), keep the parent repainting
+        // every refresh instead of waiting for the 100 ms idle poll above.
+        if animating {
+            self.win.ui.request_repaint();
+        }
 
         for (i, r) in results {
             let op = &mut self.core.ops[i];
@@ -404,5 +510,79 @@ impl Explorer {
                 op.hidden = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProgressBarAnim;
+
+    #[test]
+    fn first_frame_starts_at_actual_progress() {
+        let (state, shown, animating) = ProgressBarAnim::advance(None, 0.35, 10.0);
+        assert!((shown - 0.35).abs() < 1e-6);
+        assert!(!animating);
+        assert_eq!(state.displayed, Some(0.35));
+    }
+
+    #[test]
+    fn indeterminate_to_determinate_glides_from_zero() {
+        let prev = ProgressBarAnim::indeterminate(1.0);
+        let (mut state, shown, animating) = ProgressBarAnim::advance(Some(prev), 0.10, 1.0 + 1.0 / 60.0);
+        assert!(animating);
+        assert!(shown > 0.0 && shown < 0.02, "expected smooth glide from 0, got {shown}");
+
+        // Continue stepping until settled at 0.10 without overshoot.
+        let mut t = 1.0 + 1.0 / 60.0;
+        let mut settled = false;
+        for _ in 0..60 {
+            t += 1.0 / 60.0;
+            let (next, val, anim) = ProgressBarAnim::advance(Some(state), 0.10, t);
+            assert!(val <= 0.10 + 1e-6, "must not overshoot target: {val}");
+            state = next;
+            if !anim {
+                assert!((val - 0.10).abs() < 1e-6);
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "spring should converge within 1 second");
+    }
+
+    #[test]
+    fn stepped_updates_move_smoothly_without_overshoot_and_settle() {
+        let mut state = ProgressBarAnim::indeterminate(0.0);
+        let mut t = 0.0;
+        let mut prev_val = 0.0f32;
+        let mut max_frame_jump = 0.0f32;
+
+        // 25 discrete 4% steps spaced 120 ms apart (matching mock updater cadence).
+        for frame in 1..=240 {
+            t = frame as f64 / 60.0;
+            let step = ((t / 0.12).floor() as u32 + 1).min(25);
+            let target = step as f32 / 25.0;
+            let (next, val, _anim) = ProgressBarAnim::advance(Some(state), target, t);
+            assert!(val >= prev_val - 1e-6, "monotonic targets must stay monotonic");
+            assert!(val <= target + 1e-6, "must not overshoot target {target}: {val}");
+            max_frame_jump = max_frame_jump.max(val - prev_val);
+            prev_val = val;
+            state = next;
+        }
+        // Individual 60 fps frames should advance gently, well below a 4% discrete step.
+        assert!(max_frame_jump < 0.015, "frame jump too large: {max_frame_jump}");
+        assert!((prev_val - 1.0).abs() < 1e-4, "should settle at 1.0, got {prev_val}");
+        let (_, final_val, final_anim) = ProgressBarAnim::advance(Some(state), 1.0, t + 1.0 / 60.0);
+        assert_eq!(final_val, 1.0);
+        assert!(!final_anim);
+    }
+
+    #[test]
+    fn idle_stall_does_not_skip_animation_when_next_step_arrives() {
+        let (settled, _, anim) = ProgressBarAnim::advance(None, 0.40, 5.0);
+        assert!(!anim);
+        // Simulate a 3-second stall before progress jumps to 0.50.
+        let (_, shown, anim) = ProgressBarAnim::advance(Some(settled), 0.50, 8.0);
+        assert!(anim);
+        assert!(shown > 0.40 && shown < 0.42, "expected smooth start after stall, got {shown}");
     }
 }

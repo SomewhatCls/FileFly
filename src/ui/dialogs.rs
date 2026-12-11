@@ -219,10 +219,6 @@ impl Explorer {
                         ui.label(RichText::new(detail).size(m.font * 0.92).color(pal.text_secondary));
                     },
                 );
-                // Keep the indeterminate progress bar animating smoothly until completion or restart.
-                if progress.progress.is_none() {
-                    ui.ctx().request_repaint();
-                }
             }
             UpdateState::InstallFailed { error, .. } => {
                 if !self.is_focus_window() {
