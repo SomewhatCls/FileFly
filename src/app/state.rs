@@ -194,6 +194,8 @@ pub(crate) struct Explorer {
     /// A setting that needs the windows to start over was changed (see `refresh_windows`); handled at the start of
     /// the next host frame.
     pub(crate) refresh_pending: bool,
+    /// Cached `ViewportBuilder` while the deferred `file-ops` tool window is declared in `host_frame`.
+    pub(crate) ops_builder: Option<egui::ViewportBuilder>,
 }
 
 /// A request that involves a window other than the one it was made in (see `Explorer::pending`).
@@ -447,6 +449,7 @@ impl Explorer {
             blur: None,
             gl: None,
             refresh_pending: false,
+            ops_builder: None,
         };
         // Independent of the tabs, so it also applies when FileFly is started on a given folder.
         app.win.sidebar_width = app.core.settings.session.sidebar_width;

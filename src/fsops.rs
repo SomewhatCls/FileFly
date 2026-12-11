@@ -586,6 +586,8 @@ pub struct OpProgress {
     any_skipped: AtomicBool,
     /// "Delete permanently?" question of a delete the Recycle Bin can't fully take; the dialog answers it.
     perm: Mutex<PermPrompt>,
+    /// Wakes the UI host immediately when a prompt needs the operations window to appear.
+    pub prompt_waker: crate::waker::Waker,
 }
 
 #[derive(Default)]
@@ -645,6 +647,7 @@ impl OpProgress {
     /// `false` = leave the items alone. `reason` may be empty (the dialog then words it generically).
     pub fn ask_permanent(&self, count: usize, example: String, reason: String) -> bool {
         *lock(&self.perm) = PermPrompt::Asking { count, example, reason };
+        self.prompt_waker.wake();
         loop {
             {
                 let mut p = lock(&self.perm);

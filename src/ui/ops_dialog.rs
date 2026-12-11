@@ -94,9 +94,8 @@ impl ProgressBarAnim {
 /// it, the tail sticks, then snaps up to the head and the blob is swallowed by the right edge, while
 /// the next one oozes out of the left.
 ///
-/// Requests a repaint on the current viewport while animating and returns `true` so immediate-viewport
-/// hosts (like `ui_ops`) can also keep their parent viewport repainting.
-pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option<f32>, paused: bool) -> bool {
+/// Requests a repaint on the current viewport while animating.
+pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option<f32>, paused: bool) {
     let h = m.accessibility_scale * 6.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let anim_id = Id::unique(("progress_bar_anim", ui.ctx().viewport_id(), resp.id));
@@ -141,7 +140,6 @@ pub(crate) fn progress_bar(ui: &mut Ui, m: &Metrics, pal: &Palette, frac: Option
     if animating {
         ui.ctx().request_repaint();
     }
-    animating
 }
 
 /// Throughput graph of the last samples (newest at the right), like Explorer's "More details".
@@ -189,7 +187,6 @@ struct OpUi {
     hide: bool,
     pause: bool,
     more: bool,
-    animating: bool,
     skip: Vec<u64>,
     /// The answer to "delete permanently?": Some(true) = delete, Some(false) = cancel.
     perm: Option<bool>,
@@ -235,7 +232,7 @@ fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f
     ui.add_space(m.pad * 0.3);
     ui.label(RichText::new(headline).size(m.font * 1.05));
     ui.add_space(m.pad * 0.6);
-    out.animating = progress_bar(ui, m, pal, frac, paused);
+    progress_bar(ui, m, pal, frac, paused);
     // Running total under the bar: bytes done of total, or items done of total.
     let (tb, db, ti, di) = (
         op.progress.total_bytes.load(AO::Relaxed),
@@ -399,53 +396,151 @@ fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f
     out
 }
 
+/// Key identifying the shared file-operations progress window viewport and its temp state.
+pub(crate) const OPS_WINDOW_KEY: &str = "file-ops";
+
+/// Delay before a new operation opens the progress window, so brief operations never flash one.
+pub(crate) const OPS_POPUP_DELAY: Duration = Duration::from_millis(500);
+
+pub(crate) fn ops_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(OPS_WINDOW_KEY)
+}
+
+/// Whether `op` currently gets a panel in the progress window: hidden ops keep running in the
+/// status bar, and brand-new ops wait `OPS_POPUP_DELAY` unless they need the user's answer.
+pub(crate) fn is_op_shown(op: &ActiveOp) -> bool {
+    op.progress.permanent_question().is_some()
+        || (!op.hidden && (op.shown || op.started.elapsed() >= OPS_POPUP_DELAY))
+}
+
 impl Explorer {
-    /// One progress window for all running file operations (a separate OS window): every
-    /// operation is a panel of its own, stacked top to bottom with its own bar and graph, like
-    /// Explorer's copy dialog. A new operation adds a panel; a finished one removes its panel.
-    pub(crate) fn ui_ops(&mut self, ctx: &egui::Context) {
-        if self.core.ops.is_empty() {
-            forget_tool_window(ctx, "file-ops");
+    /// Whether the deferred `file-ops` progress window should currently be open.
+    pub(crate) fn wants_ops_window(&self) -> bool {
+        self.core.ops.iter().any(is_op_shown)
+    }
+
+    /// Whether `host_frame` must run to declare or undeclare the deferred `file-ops` viewport.
+    pub(crate) fn ops_window_needs_sync(&self) -> bool {
+        self.wants_ops_window() != self.ops_builder.is_some()
+    }
+
+    /// Shortest time until a running, unhidden operation crosses `OPS_POPUP_DELAY` while the
+    /// progress window is closed. Used by `Host::logic` so timer jitter never misses the popup.
+    pub(crate) fn next_ops_window_wake(&self) -> Option<Duration> {
+        if self.ops_builder.is_some() {
+            return None;
+        }
+        self.core
+            .ops
+            .iter()
+            .filter(|op| !op.hidden && !op.shown)
+            .filter_map(|op| OPS_POPUP_DELAY.checked_sub(op.started.elapsed()))
+            .min()
+    }
+
+    /// Computes metrics, palette, and transparency for the `file-ops` viewport from core settings
+    /// and its own DPI / theme (so dragging it across monitors with different scaling works cleanly).
+    fn ops_window_style(&mut self, ctx: &egui::Context) -> (Metrics, Palette, TransparencyEffect) {
+        let text_scale = self
+            .window_index(self.focus)
+            .or_else(|| (!self.windows.is_empty()).then_some(0))
+            .map(|i| self.windows[i].text_scale)
+            .unwrap_or(1.0);
+        let font = self.core.settings.effective_font_size(text_scale);
+        let m = Metrics::new(font, ctx.pixels_per_point(), self.core.settings.compact);
+        let transparency = (self.core.transparency
+            && self.core.settings.transparency_effect.or_supported() != TransparencyEffect::None)
+            .then(|| self.core.settings.transparency_effect.or_supported())
+            .unwrap_or(TransparencyEffect::None);
+        let pal = Palette::new(ctx.theme(), self.get_accent(), transparency);
+        (m, pal, transparency)
+    }
+
+    /// Declares or undeclares the deferred `file-ops` progress window from `host_frame`.
+    /// Running it as a deferred viewport decouples its 60–240 fps progress animations from the main
+    /// explorer windows (which stay idle while operations run) and keeps it open across focus changes.
+    pub(crate) fn declare_ops_window(&mut self, ctx: &egui::Context, shared: &Arc<std::sync::Mutex<Explorer>>) {
+        if !self.wants_ops_window() {
+            if self.ops_builder.take().is_some() {
+                forget_tool_window(ctx, OPS_WINDOW_KEY);
+            }
             return;
         }
-        self.win.ui.request_repaint_after(Duration::from_millis(100));
-        let (m, pal) = (self.win.m, self.win.pal);
+
+        if self.ops_builder.is_none() {
+            let owner_idx = self.window_index(self.focus).or_else(|| (!self.windows.is_empty()).then_some(0));
+            let owner_vid = owner_idx.map(|i| self.windows[i].vid);
+            let (m, _, transparency) = self.ops_window_style(ctx);
+            let width = m.accessibility_scale * 440.0;
+            let mut shown = 0usize;
+            let mut first_title = String::new();
+            let mut any_cancelable = false;
+            for op in self.core.ops.iter().filter(|o| is_op_shown(o)) {
+                if shown == 0 {
+                    first_title = op.title.clone();
+                }
+                shown += 1;
+                any_cancelable |= op.cancelable;
+            }
+            let title = if shown == 1 { first_title } else { format!("{shown} operations") };
+            let spec = ToolWindow {
+                key: OPS_WINDOW_KEY,
+                caption: &title,
+                width,
+                max_height: m.accessibility_scale * 640.0,
+                transparency,
+                custom_frame: self.core.settings.custom_frame,
+                hold_open: any_cancelable,
+                anchor: None,
+            };
+            self.ops_builder = Some(tool_window_builder(ctx, owner_vid, &m, &spec));
+        }
+
+        let Some(builder) = self.ops_builder.clone() else { return };
+        let shared = Arc::clone(shared);
+        ctx.show_viewport_deferred(ops_viewport_id(), builder, move |ui, _class| {
+            let mut ex = shared.lock().unwrap_or_else(|e| e.into_inner());
+            ex.ops_pass(ui);
+        });
+    }
+
+    /// One pass of the deferred `file-ops` progress window, run independently of any main window.
+    fn ops_pass(&mut self, ui: &mut Ui) {
+        self.pump_core();
+        let ctx = ui.ctx().clone();
+        sync_fonts(&ctx);
+        let (m, pal, transparency) = self.ops_window_style(&ctx);
         let now = Instant::now();
-        let ctx = ctx.clone();
         let width = m.accessibility_scale * 440.0;
 
-        // Operations that currently get a panel (hidden ones keep running without one, and very
-        // short ones never pop up at all).
-        // An operation that is waiting for the user's answer always gets its panel.
-        let is_shown = |op: &ActiveOp| {
-            op.progress.permanent_question().is_some()
-                || (!op.hidden && op.started.elapsed() >= Duration::from_millis(500))
-        };
         let mut shown = 0usize;
-        let mut animating = false;
         let mut first_title = String::new();
         let mut any_cancelable = false;
-        for op in self.core.ops.iter_mut().filter(|o| is_shown(o)) {
+        for op in self.core.ops.iter_mut().filter(|o| is_op_shown(o)) {
+            op.shown = true;
             op.sample(now);
             if shown == 0 {
                 first_title = op.title.clone();
             }
             shown += 1;
             any_cancelable |= op.cancelable;
-            animating |= op.progress.preparing.load(AO::Relaxed) || op.fraction().is_none();
         }
         if shown == 0 {
-            forget_tool_window(&ctx, "file-ops");
+            self.wake_host();
             return;
         }
 
+        // Poll atomic progress counters 10x/s while settled; active progress bars request vsync
+        // repaints on this viewport only.
+        ctx.request_repaint_after(Duration::from_millis(100));
+
         let title = if shown == 1 { first_title } else { format!("{shown} operations") };
         let spec = ToolWindow {
-            key: "file-ops",
+            key: OPS_WINDOW_KEY,
             caption: &title,
             width,
             max_height: m.accessibility_scale * 640.0,
-            transparency: self.win.backdrop_transparency.unwrap_or(TransparencyEffect::None),
+            transparency,
             custom_frame: self.core.settings.custom_frame,
             // The window's own close button / Alt+F4 cancels every cancelable operation in it (the window
             // then stays until they have really stopped); without any, it just hides them.
@@ -453,11 +548,11 @@ impl Explorer {
             anchor: None,
         };
         let mut results: Vec<(usize, OpUi)> = Vec::new();
-        let close_requested = tool_window(&ctx, &m, &pal, &spec, |ui| {
+        let close_requested = render_tool_window(ui, &m, &pal, &spec, |ui| {
             ui.add_space(m.pad * 0.5);
             let mut first = true;
             for (i, op) in self.core.ops.iter_mut().enumerate() {
-                if !is_shown(op) {
+                if !is_op_shown(op) {
                     continue;
                 }
                 if !first {
@@ -467,17 +562,11 @@ impl Explorer {
                 }
                 first = false;
                 let r = ui.push_id(op.id, |ui| op_panel(ui, &m, &pal, op, width)).inner;
-                animating |= r.animating;
                 results.push((i, r));
             }
         });
-        // The tool window is an immediate viewport drawn as part of the parent frame, so while any
-        // bar is animating (indeterminate or smoothly interpolating), keep the parent repainting
-        // every refresh instead of waiting for the 100 ms idle poll above.
-        if animating {
-            self.win.ui.request_repaint();
-        }
 
+        let mut hid_any = false;
         for (i, r) in results {
             let op = &mut self.core.ops[i];
             if r.more {
@@ -508,7 +597,15 @@ impl Explorer {
             }
             if hide {
                 op.hidden = true;
+                hid_any = true;
             }
+        }
+        if hid_any {
+            // Update the focused window's status bar immediately so the hidden operation appears there.
+            self.repaint_all_windows(&ctx);
+        }
+        if self.ops_window_needs_sync() {
+            self.wake_host();
         }
     }
 }
@@ -584,5 +681,63 @@ mod tests {
         let (_, shown, anim) = ProgressBarAnim::advance(Some(settled), 0.50, 8.0);
         assert!(anim);
         assert!(shown > 0.40 && shown < 0.42, "expected smooth start after stall, got {shown}");
+    }
+
+    #[test]
+    fn op_visibility_respects_delay_hidden_shown_and_prompt() {
+        use super::{OPS_POPUP_DELAY, is_op_shown};
+        use crate::prelude::*;
+
+        let spec = OpSpec { title: "Copying".to_owned(), from: String::new(), to: String::new(), cancelable: true };
+        let mut op = ActiveOp::new(1, spec, Arc::default());
+
+        // Brand-new op waits for OPS_POPUP_DELAY so quick operations never flash a window.
+        assert!(!is_op_shown(&op));
+
+        // Once it has been shown (e.g. after an early prompt), it stays visible without flickering.
+        op.shown = true;
+        assert!(is_op_shown(&op));
+
+        // Hiding removes it from the ops window even if already shown or past the delay.
+        op.hidden = true;
+        assert!(!is_op_shown(&op));
+
+        // Past OPS_POPUP_DELAY while unhidden shows it even if never displayed yet.
+        op.shown = false;
+        op.hidden = false;
+        op.started = Instant::now() - OPS_POPUP_DELAY - Duration::from_millis(5);
+        assert!(is_op_shown(&op));
+    }
+
+    #[test]
+    fn permanent_prompt_wakes_host_waker_immediately() {
+        use crate::prelude::*;
+        use std::sync::atomic::AtomicUsize;
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w2 = Arc::clone(&wakes);
+        let waker = Waker::default();
+        waker.set(move |_| {
+            w2.fetch_add(1, AO::SeqCst);
+        });
+
+        let mut progress = OpProgress::default();
+        progress.prompt_waker = waker;
+        let progress = Arc::new(progress);
+        let p_worker = Arc::clone(&progress);
+        let worker = std::thread::spawn(move || p_worker.ask_permanent(1, "big.iso".to_owned(), String::new()));
+
+        // Wait briefly for the worker to publish the prompt and wake the host.
+        for _ in 0..50 {
+            if progress.permanent_question().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(progress.permanent_question().is_some());
+        assert_eq!(wakes.load(AO::SeqCst), 1);
+
+        progress.answer_permanent(false);
+        assert!(!worker.join().unwrap());
     }
 }

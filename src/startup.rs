@@ -180,9 +180,12 @@ impl eframe::App for Host {
     /// Runs when eframe skips `ui` because the hidden root and every window are occluded or minimized:
     /// ask for one paint pass whenever the host has work that spawns or updates windows.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.ex.lock().unwrap_or_else(|e| e.into_inner()).needs_host_frame() {
+        let ex = self.ex.lock().unwrap_or_else(|e| e.into_inner());
+        if ex.needs_host_frame() {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+        } else if let Some(delay) = ex.next_ops_window_wake() {
+            ctx.request_repaint_after_for(delay + Duration::from_millis(10), egui::ViewportId::ROOT);
         }
     }
 

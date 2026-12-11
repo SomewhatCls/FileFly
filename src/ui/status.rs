@@ -172,9 +172,19 @@ impl Explorer {
                     });
                 });
             });
-        for id in reopen {
-            if let Some(op) = self.core.ops.iter_mut().find(|o| o.id == id) {
-                op.hidden = false;
+        if !reopen.is_empty() {
+            for id in reopen {
+                if let Some(op) = self.core.ops.iter_mut().find(|o| o.id == id) {
+                    op.hidden = false;
+                }
+            }
+            if self.ops_builder.is_some() {
+                let vid = ops_viewport_id();
+                self.ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+                self.ctx.request_repaint_of(vid);
+            } else {
+                self.wake_host();
             }
         }
     }

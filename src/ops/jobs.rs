@@ -26,6 +26,9 @@ pub(crate) struct ActiveOp {
     pub(crate) expanded: bool,
     /// The user closed the dialog of an operation that can't be cancelled.
     pub(crate) hidden: bool,
+    /// True once this operation has been displayed in the operations window (so answering an early
+    /// prompt before the 500 ms threshold doesn't flicker the window closed and open again).
+    pub(crate) shown: bool,
     pub(crate) cancelling: bool,
     pub(crate) last_t: Instant,
     /// The count (bytes, or items when `by_items`) at the last sample.
@@ -52,6 +55,7 @@ impl ActiveOp {
             started: now,
             expanded: false,
             hidden: false,
+            shown: false,
             cancelling: false,
             last_t: now,
             last_bytes: 0,

@@ -246,8 +246,11 @@ impl Explorer {
     fn begin_op(&mut self, spec: OpSpec) -> (u64, Arc<OpProgress>) {
         let id = self.core.next_op;
         self.core.next_op += 1;
-        let progress = Arc::new(OpProgress::default());
+        let mut progress = OpProgress::default();
+        progress.prompt_waker = self.core.host_waker.clone();
+        let progress = Arc::new(progress);
         self.core.ops.push(ActiveOp::new(id, spec, progress.clone()));
+        self.core.host_waker.wake_after(OPS_POPUP_DELAY + Duration::from_millis(10));
         (id, progress)
     }
 
