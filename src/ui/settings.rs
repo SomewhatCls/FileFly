@@ -21,6 +21,10 @@ pub(crate) struct SettingsPage {
     /// The "View licenses" button was pressed: open the licensing popup.
     pub(crate) show_licenses: bool,
     /// Current state of the update check.
+    #[cfg_attr(
+        not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))),
+        allow(dead_code)
+    )]
     pub(crate) update: UpdateState,
     pub(crate) check_update: bool,
     pub(crate) download_update: bool,
@@ -729,34 +733,69 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
             Some("Shows a button next to Settings that lists what changed in this version. A dot marks it until you have read the notes. Reading them loads them from GitHub."),
             |ui| fl_switch(ui, m, pal, &mut sp.s.show_whats_new),
         );
-        // Do not show the updates section on msix versions of the app.
-        #[cfg(feature = "github-updater")]
+        #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
         {
+            #[cfg(feature = "github-updater")]
+            let (launch_hint, idle_hint) = (
+                "If active, the app will contact GitHub on launch to check for the newest release. If an update was found, it is shown as a notification.",
+                "Checks GitHub Releases for whether the latest version is installed.",
+            );
+            #[cfg(all(windows, feature = "msstore-updater"))]
+            let (launch_hint, idle_hint) = (
+                "If active, the app will check for updates on launch. If an update was found, it is shown as a notification.",
+                "Checks whether the latest version is installed.",
+            );
+
+            let available_copy = |info: &UpdateInfo| -> (&'static str, &'static str) {
+                #[cfg(feature = "github-updater")]
+                {
+                    let UpdateInfo::GitHub { can_patch, .. } = info;
+                    if *can_patch {
+                        ("You can update to a newer version, click the Update button to start.", "Update")
+                    } else {
+                        ("You can update to a newer version, click the Download button to start.", "Download")
+                    }
+                }
+                #[cfg(all(windows, feature = "msstore-updater"))]
+                {
+                    let UpdateInfo::Store { .. } = info;
+                    ("You can update to a newer version, click the Update button to start.", "Update")
+                }
+            };
+
             fl_divider(ui, m, pal);
             fl_row(
                 ui,
                 m,
                 pal,
                 "Check for updates on launch",
-                Some("If active, the app will contact GitHub on launch to check for the newest release. If an update was found, it is shown as a notification."),
-                |ui| fl_switch(ui, m, pal, &mut sp.s.startup_update_check),
+                Some(launch_hint),
+                |ui| fl_switch(ui, m, pal, sp.s.startup_update_check_mut()),
             );
             fl_divider(ui, m, pal);
             let (hint, label) = match &sp.update {
-                UpdateState::Idle => (
-                    "Checks the github releases for whether the latest version is installed.".to_owned(),
-                    "Check",
-                ),
+                UpdateState::Idle => (idle_hint.to_owned(), "Check"),
                 UpdateState::Checking => ("Checking…".to_owned(), "Check"),
                 UpdateState::UpToDate => ("You are up-to-date.".to_owned(), "Check"),
-                UpdateState::Available(_) => (
-                    "You can update to a newer version, click the Download button to start.".to_owned(),
-                    "Download",
-                ),
+                UpdateState::Available(info) | UpdateState::ConfirmInstall(info) => {
+                    let (h, l) = available_copy(info);
+                    (h.to_owned(), l)
+                }
+                UpdateState::Updating { .. } => ("Updating…".to_owned(), "Updating…"),
+                UpdateState::InstallFailed { info, error } => {
+                    let (_, l) = available_copy(info);
+                    (format!("Couldn't install update: {error}"), l)
+                }
                 UpdateState::Failed(e) => (format!("Couldn't check for updates: {e}."), "Check"),
             };
             let available = matches!(sp.update, UpdateState::Available(_));
-            let busy = matches!(sp.update, UpdateState::Checking);
+            let busy = matches!(
+                sp.update,
+                UpdateState::Checking
+                    | UpdateState::ConfirmInstall(_)
+                    | UpdateState::Updating { .. }
+                    | UpdateState::InstallFailed { .. }
+            );
 
             fl_row(ui, m, pal, "Check for updates", Some(&hint), |ui| {
                 let clicked = ui
@@ -882,7 +921,7 @@ impl Explorer {
             self.apply(Action::CheckForUpdate);
         }
         if download_update {
-            self.apply(Action::DownloadUpdate);
+            self.apply(Action::ApplyUpdate);
         }
     }
 }

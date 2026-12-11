@@ -38,7 +38,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering as AO},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AO},
     },
     time::{Duration, SystemTime},
 };
@@ -576,6 +576,8 @@ pub struct OpProgress {
     pub cancel: AtomicBool,
     /// Set by the dialog; the worker waits (at chunk boundaries) until it is cleared.
     pub paused: AtomicBool,
+    /// Registered worker threads currently running unpaused work (decremented while parked in `checkpoint`).
+    busy_workers: AtomicUsize,
     /// The worker cannot pause (it runs an external ZIP tool): the dialog then has no Pause button.
     pub unpausable: AtomicBool,
     current: Mutex<String>,
@@ -586,6 +588,8 @@ pub struct OpProgress {
     any_skipped: AtomicBool,
     /// "Delete permanently?" question of a delete the Recycle Bin can't fully take; the dialog answers it.
     perm: Mutex<PermPrompt>,
+    /// Wakes the UI host immediately when a prompt needs the operations window to appear.
+    pub prompt_waker: crate::waker::Waker,
 }
 
 #[derive(Default)]
@@ -603,6 +607,38 @@ thread_local! {
     static ITEM_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ITEM_DONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ITEM_TOTAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Pointer to the `OpProgress` this worker thread is currently registered with (null if none).
+    static WORKER_PROG: std::cell::Cell<*const OpProgress> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Keeps a worker thread counted as actively working on an `OpProgress` until dropped (or parked in
+/// `OpProgress::checkpoint`).
+pub struct WorkerGuard<'a> {
+    prog: &'a OpProgress,
+    prev: *const OpProgress,
+    counted: bool,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        WORKER_PROG.with(|c| c.set(self.prev));
+        if self.counted {
+            self.prog.busy_workers.fetch_sub(1, AO::AcqRel);
+        }
+    }
+}
+
+struct ParkGuard<'a> {
+    prog: &'a OpProgress,
+    parked: bool,
+}
+
+impl Drop for ParkGuard<'_> {
+    fn drop(&mut self) {
+        if self.parked {
+            self.prog.busy_workers.fetch_add(1, AO::AcqRel);
+        }
+    }
 }
 
 /// What a cancelled operation stops with. A type of its own, so that it is recognized by what it is
@@ -645,6 +681,7 @@ impl OpProgress {
     /// `false` = leave the items alone. `reason` may be empty (the dialog then words it generically).
     pub fn ask_permanent(&self, count: usize, example: String, reason: String) -> bool {
         *lock(&self.perm) = PermPrompt::Asking { count, example, reason };
+        self.prompt_waker.wake();
         loop {
             {
                 let mut p = lock(&self.perm);
@@ -735,11 +772,39 @@ impl OpProgress {
         ITEM_TOTAL.with(|c| c.set(c.get() + n));
     }
 
+    /// Registers the current thread as an active worker for this operation until the returned guard
+    /// drops (or while it is parked inside `checkpoint`).
+    pub fn enter_worker(&self) -> WorkerGuard<'_> {
+        let me = self as *const OpProgress;
+        let prev = WORKER_PROG.with(|c| c.replace(me));
+        let counted = prev != me;
+        if counted {
+            self.busy_workers.fetch_add(1, AO::AcqRel);
+        }
+        WorkerGuard { prog: self, prev, counted }
+    }
+
+    fn park_worker(&self) -> ParkGuard<'_> {
+        let parked = WORKER_PROG.with(|c| c.get() == (self as *const OpProgress));
+        if parked {
+            self.busy_workers.fetch_sub(1, AO::AcqRel);
+        }
+        ParkGuard { prog: self, parked }
+    }
+
+    /// True once pause was requested and every registered worker has parked at a checkpoint.
+    pub fn is_paused_settled(&self) -> bool {
+        self.paused.load(AO::Acquire) && self.busy_workers.load(AO::Acquire) == 0
+    }
+
     /// Called between chunks / items: waits while paused, fails once the operation (or just this
     /// item) is cancelled.
-    fn checkpoint(&self) -> io::Result<()> {
-        while self.paused.load(AO::Relaxed) && !self.cancelled() && !self.this_item_skipped() {
-            std::thread::sleep(Duration::from_millis(50));
+    pub fn checkpoint(&self) -> io::Result<()> {
+        if self.paused.load(AO::Acquire) && !self.cancelled() && !self.this_item_skipped() {
+            let _parked = self.park_worker();
+            while self.paused.load(AO::Acquire) && !self.cancelled() && !self.this_item_skipped() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         if self.cancelled() || self.this_item_skipped() {
             return Err(cancelled_error());
@@ -813,6 +878,7 @@ fn copy_file(from: &Path, to: &Path, prog: &OpProgress) -> io::Result<()> {
 /// Recursive copy into `destination` (always a temp folder, so partial results are never visible).
 /// The depth limit turns a junction/symlink loop into an error instead of endless recursion.
 fn copy_tree(source: &Path, destination: &Path, depth: usize, prog: &OpProgress) -> io::Result<()> {
+    prog.checkpoint()?;
     if depth > 128 {
         return Err(io::Error::other("folders are nested too deeply (possible link loop)"));
     }
@@ -836,6 +902,7 @@ fn copy_tree(source: &Path, destination: &Path, depth: usize, prog: &OpProgress)
 ///
 /// Reports to (and obeys pause/cancel of) `prog`.
 pub fn copy_item_with(source: &Path, destination: &Path, prog: &OpProgress) -> io::Result<()> {
+    prog.checkpoint()?;
     if fs::symlink_metadata(destination).is_ok() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the destination already exists"));
     }

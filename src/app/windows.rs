@@ -357,9 +357,12 @@ impl Explorer {
     }
 
     /// Repaints every window (the one being drawn included), each on its own.
-    fn repaint_all_windows(&self, ctx: &egui::Context) {
+    pub(crate) fn repaint_all_windows(&self, ctx: &egui::Context) {
         for w in &self.windows {
             repaint_window(ctx, w.vid, Duration::ZERO);
+        }
+        if self.ops_builder.is_some() {
+            repaint_window(ctx, ops_viewport_id(), Duration::ZERO);
         }
     }
 
@@ -371,13 +374,14 @@ impl Explorer {
     }
 
     /// Whether the hidden root host needs a full `ui` pass even when it and every window are hidden or
-    /// minimized: an incoming peer handover, queued cross-window work, a pending refresh, or a window not yet
-    /// declared to eframe.
+    /// minimized: an incoming peer handover, queued cross-window work, a pending refresh, a window not yet
+    /// declared to eframe, or the deferred `file-ops` window needing to open or close.
     pub(crate) fn needs_host_frame(&self) -> bool {
         self.core.peers.has_inbox()
             || !self.pending.is_empty()
             || self.refresh_pending
             || self.windows.iter().any(|w| !w.declared)
+            || self.ops_window_needs_sync()
     }
 
     /// One host frame: shared bookkeeping, then every window is declared. Called by the host app
@@ -401,6 +405,9 @@ impl Explorer {
             for w in &mut self.windows {
                 w.refresh_shell(&self.core.settings);
             }
+            if let Some(builder) = self.ops_builder.take() {
+                self.ops_builder = Some(builder.with_decorations(!self.core.settings.custom_frame));
+            }
             self.apply_render_settings();
         }
 
@@ -421,6 +428,7 @@ impl Explorer {
                 ex.window_pass(serial, ui);
             });
         }
+        self.declare_ops_window(ctx, shared);
         // This frame ran because a worker, a message or a setting woke the host: any window may be affected.
         self.repaint_all_windows(ctx);
     }
@@ -447,8 +455,8 @@ impl Explorer {
         if close {
             self.close_window(serial);
         }
-        if !self.pending.is_empty() {
-            self.wake_host(); // tab moves and merges run in the host frame
+        if !self.pending.is_empty() || self.ops_window_needs_sync() {
+            self.wake_host(); // tab moves, merges, and ops window open/close run in the host frame
         }
     }
 
@@ -461,6 +469,10 @@ impl Explorer {
             set_taskbar_icon(&n);
             self.win.native = Some(n);
             self.win.last_title.clear(); // makes the title code set the real title
+            #[cfg(all(windows, feature = "msstore-updater"))]
+            if std::mem::take(&mut self.core.pending_startup_update_check) {
+                self.check_for_update(true);
+            }
         } else {
             self.win.ui.request_repaint();
         }
@@ -553,7 +565,9 @@ impl Explorer {
 
         // Collect actions triggered by the UI and shortcuts.
         let mut actions: Vec<Action> = Vec::new();
-        self.collect_shortcuts(ui, &mut actions);
+        if !self.is_update_blocking() {
+            self.collect_shortcuts(ui, &mut actions);
+        }
 
         if self.win.tab_drag.is_some() {
             self.draw_backdrop_blur(ui);
@@ -571,11 +585,11 @@ impl Explorer {
         self.ui_confirm(ui);
         self.ui_picker(ui);
         self.ui_whats_new(ui);
-        // Dialogs that belong to no window (operations, paste and restore questions): shown by the focused
-        // window only, as its child windows, so a question never appears twice. They are not drawn
-        // from the hidden root: egui does not run the callback of a viewport nested in a hidden window.
+        self.ui_update(ui);
+        // Immediate dialogs that belong to no window (paste and restore questions): shown by the focused
+        // window only, as its child windows, so a question never appears twice. (File operations live
+        // in their own deferred viewport declared in `host_frame`.)
         if self.is_focus_window() {
-            self.ui_ops(&ctx);
             self.ui_conflict(&ctx);
             self.ui_restore_conflict(&ctx);
         }

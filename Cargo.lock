@@ -26,6 +26,7 @@ dependencies = [
  "raw-window-handle",
  "resvg 0.50.0",
  "rfd",
+ "ring",
  "semver",
  "serde",
  "serde_json",
@@ -34,6 +35,9 @@ dependencies = [
  "ureq",
  "url",
  "window-vibrancy",
+ "windows 0.62.2",
+ "windows-collections",
+ "windows-future",
  "winreg",
  "winres",
 ]

@@ -262,6 +262,16 @@ impl Explorer {
                 }
                 AppMsg::PropsMeta { id, meta } => self.props_meta_arrived(id, meta),
                 AppMsg::UpdateChecked { announce, result } => self.update_checked(announce, result),
+                #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
+                AppMsg::UpdatePrepared => self.update_prepared(),
+                #[cfg(all(windows, feature = "msstore-updater"))]
+                AppMsg::StoreUpdatesReady(result) => self.store_updates_ready(result),
+                #[cfg(feature = "github-updater")]
+                AppMsg::GitHubPatchReady(result) => self.github_patch_ready(result),
+                #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
+                AppMsg::UpdateProgress(progress) => self.update_progress(progress),
+                #[cfg(all(windows, feature = "msstore-updater"))]
+                AppMsg::UpdateInstallFinished(result) => self.update_install_finished(result),
                 AppMsg::ReleaseNotes(result) => {
                     // (ignored when the popup was closed while loading)
                     if self.win.whats_new.is_some() {
@@ -321,11 +331,20 @@ impl Explorer {
     /// window that owns the tab, folder sizes to every tab that shows them, file changes to every window that
     /// shows the folder. Runs once per frame, outside any window (`cur` is None).
     pub(crate) fn pump_core(&mut self) {
+        let ops_before = self.core.ops.len();
         while let Ok(msg) = self.core.msg_rx.try_recv() {
             self.route_msg(msg);
         }
         let focus = self.window_index(self.focus).unwrap_or(0);
         self.with_window(focus, |ex| ex.pump_staging());
+        if self.ops_window_needs_sync() {
+            self.wake_host();
+        } else if self.core.ops.len() != ops_before && self.ops_builder.is_some() {
+            self.ctx.request_repaint_of(ops_viewport_id());
+        }
+        if self.core.ops.len() != ops_before {
+            self.repaint_all_windows(&self.ctx);
+        }
 
         let sizes: Vec<IndexMsg> = std::iter::from_fn(|| self.core.idx_rx.try_recv().ok()).collect();
         let changed = self.core.watcher.as_ref().map(|w| w.take()).unwrap_or_default();

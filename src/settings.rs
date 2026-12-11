@@ -164,6 +164,9 @@ pub(crate) struct Settings {
     #[serde(skip)]
     pub(crate) session_readonly: bool,
     pub(crate) startup_update_check: bool,
+    /// Separate from `startup_update_check` so existing packaged installs (whose settings.json
+    /// already wrote `startup_update_check: false`) default to on.
+    pub(crate) store_update_check: bool,
     /// Reopen the tabs of the previous session on start.
     pub(crate) restore_tabs: bool,
     /// Show the "What's new" button until the release notes of the running version were read.
@@ -202,6 +205,7 @@ impl Default for Settings {
             folder_icons: HashMap::new(),
             transparency_effect: TransparencyEffect::system_default(),
             startup_update_check: false,
+            store_update_check: true,
             restore_tabs: true,
             show_whats_new: true,
             whats_new_seen: String::new(),
@@ -232,8 +236,38 @@ impl Settings {
         theme, font_size, follow_text_scale, left_drag_space, custom_frame, use_system_accent,
         custom_accent, transparency_effect, show_hidden, date_format, network_drives,
         max_search_results, search_threads, calculate_folder_sizes,
-        git_activated, compact, startup_update_check, restore_tabs, show_whats_new, blur_paning,
+        git_activated, compact, startup_update_check, store_update_check, restore_tabs,
+        show_whats_new, blur_paning,
     );
+
+    /// Whether the active updater backend should check for updates on launch.
+    pub(crate) fn startup_update_check_enabled(&self) -> bool {
+        #[cfg(feature = "github-updater")]
+        {
+            self.startup_update_check
+        }
+        #[cfg(all(windows, feature = "msstore-updater"))]
+        {
+            self.store_update_check
+        }
+        #[cfg(not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))))]
+        {
+            false
+        }
+    }
+
+    /// Mutable access to the active updater backend's launch-check toggle.
+    #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
+    pub(crate) fn startup_update_check_mut(&mut self) -> &mut bool {
+        #[cfg(feature = "github-updater")]
+        {
+            &mut self.startup_update_check
+        }
+        #[cfg(all(windows, feature = "msstore-updater"))]
+        {
+            &mut self.store_update_check
+        }
+    }
 
     /// Size the UI actually uses. Following the system replaces the custom size.
     pub(crate) fn effective_font_size(&mut self, system_scale: f32) -> f32 {
@@ -291,5 +325,21 @@ pub(crate) fn save_settings(s: &Settings) {
     let _ = fs::create_dir_all(&dir);
     if let Ok(t) = serde_json::to_string_pretty(s) {
         let _ = fs::write(dir.join("settings.json"), t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_json_keeps_store_update_check_default_on() {
+        let s: Settings = serde_json::from_str(r#"{"startup_update_check": false}"#).unwrap();
+        assert!(!s.startup_update_check);
+        assert!(s.store_update_check);
+
+        let turned_off: Settings =
+            serde_json::from_str(r#"{"store_update_check": false}"#).unwrap();
+        assert!(!turned_off.store_update_check);
     }
 }

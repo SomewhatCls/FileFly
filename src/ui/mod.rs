@@ -21,6 +21,7 @@ pub mod picker;
 pub(crate) use chrome::*;
 pub(crate) use file_table::*;
 pub(crate) use licenses::*;
+pub(crate) use ops_dialog::{OPS_POPUP_DELAY, ops_viewport_id};
 pub(crate) use props::*;
 pub(crate) use settings::*;
 pub(crate) use sidebar::*;
