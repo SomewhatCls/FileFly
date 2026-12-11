@@ -21,6 +21,10 @@ pub(crate) struct SettingsPage {
     /// The "View licenses" button was pressed: open the licensing popup.
     pub(crate) show_licenses: bool,
     /// Current state of the update check.
+    #[cfg_attr(
+        not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))),
+        allow(dead_code)
+    )]
     pub(crate) update: UpdateState,
     pub(crate) check_update: bool,
     pub(crate) download_update: bool,

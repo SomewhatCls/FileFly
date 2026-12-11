@@ -14,6 +14,7 @@ use super::{
 use crate::prelude::*;
 use ring::digest::{Context as DigestContext, SHA256};
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -225,8 +226,52 @@ fn select_latest_release(
     best.map(|(_, sel)| sel)
 }
 
+#[derive(Deserialize)]
+struct ReleasesCache {
+    etag: String,
+    releases: Vec<Release>,
+}
+
+#[derive(Serialize)]
+struct ReleasesCacheRef<'a> {
+    etag: &'a str,
+    releases: &'a [Release],
+}
+
+/// Stored directly in `app_dir()` (outside `app_dir()/updates`, which `sweep_old_update_files` clears).
+fn releases_cache_path() -> PathBuf {
+    app_dir().join("update-cache.json")
+}
+
+fn load_releases_cache(path: &Path) -> Option<ReleasesCache> {
+    let bytes = fs::read(path).ok()?;
+    let cache: ReleasesCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.etag.trim().is_empty() {
+        return None;
+    }
+    Some(cache)
+}
+
+fn save_releases_cache(path: &Path, etag: &str, releases: &[Release]) {
+    let Ok(bytes) = serde_json::to_vec(&ReleasesCacheRef { etag, releases }) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn fetch_recent_releases() -> Result<Vec<Release>, FetchError> {
-    ureq::get(&format!(
+    let cache_path = releases_cache_path();
+    let cache = load_releases_cache(&cache_path);
+
+    let mut req = ureq::get(&format!(
         "https://api.github.com/repos/{REPO}/releases?per_page=15"
     ))
     .header(
@@ -234,19 +279,45 @@ fn fetch_recent_releases() -> Result<Vec<Release>, FetchError> {
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
     )
     .header("Accept", "application/vnd.github+json")
-    .header("X-GitHub-Api-Version", "2022-11-28")
-    .config()
-    .timeout_global(Some(Duration::from_secs(8)))
-    .build()
-    .call()
-    .map_err(|e| match e {
-        ureq::Error::StatusCode(404) => FetchError::NotFound,
-        ureq::Error::StatusCode(403 | 429) => FetchError::RateLimited,
-        other => FetchError::Other(other.to_string()),
-    })?
-    .body_mut()
-    .read_json::<Vec<Release>>()
-    .map_err(|e| FetchError::Other(e.to_string()))
+    .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(cached) = &cache {
+        req = req.header("If-None-Match", &cached.etag);
+    }
+
+    let mut response = req
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .call()
+        .map_err(|e| FetchError::Other(e.to_string()))?;
+
+    match response.status().as_u16() {
+        304 => match cache {
+            Some(cached) => Ok(cached.releases),
+            None => Err(FetchError::Other("unexpected 304 Not Modified".to_owned())),
+        },
+        200 => {
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let releases = response
+                .body_mut()
+                .read_json::<Vec<Release>>()
+                .map_err(|e| FetchError::Other(e.to_string()))?;
+            if let Some(etag) = etag {
+                save_releases_cache(&cache_path, &etag, &releases);
+            }
+            Ok(releases)
+        }
+        404 => Err(FetchError::NotFound),
+        403 | 429 => Err(FetchError::RateLimited),
+        status => Err(FetchError::Other(format!("http status: {status}"))),
+    }
 }
 
 /// True on Windows when the running `FileFly.exe` sits beside an Inno Setup uninstaller
@@ -478,6 +549,56 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn is_rate_limited(status: u16, headers: &ureq::http::HeaderMap) -> bool {
+    if status == 429 {
+        return true;
+    }
+    if status != 403 {
+        return false;
+    }
+    if headers.contains_key("retry-after") {
+        return true;
+    }
+    headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("0")
+}
+
+fn format_retry_after(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let secs = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())?;
+    if !(1..=3600).contains(&secs) {
+        return None;
+    }
+    if secs < 60 {
+        let unit = if secs == 1 { "second" } else { "seconds" };
+        Some(format!("in about {secs} {unit}"))
+    } else {
+        let mins = secs.div_ceil(60);
+        let unit = if mins == 1 { "minute" } else { "minutes" };
+        Some(format!("in about {mins} {unit}"))
+    }
+}
+
+fn download_status_error(status: u16, headers: &ureq::http::HeaderMap) -> String {
+    if is_rate_limited(status, headers) {
+        if let Some(wait) = format_retry_after(headers) {
+            return format!("GitHub rate limit reached. Try again {wait}.");
+        }
+        return "GitHub rate limit reached. Please try again later.".to_owned();
+    }
+    match status {
+        403 => "Download was blocked (HTTP 403).".to_owned(),
+        404 => "Update file not found on GitHub (HTTP 404).".to_owned(),
+        _ => format!("Download failed (HTTP {status})."),
+    }
+}
+
 fn stream_download_and_verify(
     url: &str,
     dest_part: &Path,
@@ -496,11 +617,17 @@ fn stream_download_and_verify(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
         )
         .config()
+        .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_body(Some(Duration::from_secs(30)))
         .build()
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(download_status_error(status, response.headers()));
+    }
 
     let content_len = response
         .headers()
@@ -889,5 +1016,93 @@ mod tests {
         assert_eq!(parse_mock_mode("offline"), Some(MockMode::Offline));
         assert_eq!(parse_mock_mode("uptodate"), Some(MockMode::UpToDate));
         assert_eq!(parse_mock_mode("unknown"), None);
+    }
+
+    fn header_map(pairs: &[(&'static str, &'static str)]) -> ureq::http::HeaderMap {
+        let mut map = ureq::http::HeaderMap::new();
+        for &(k, v) in pairs {
+            map.insert(
+                ureq::http::header::HeaderName::from_static(k),
+                ureq::http::header::HeaderValue::from_static(v),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn download_status_error_classifies_rate_limits_and_http_errors() {
+        let empty = header_map(&[]);
+        assert_eq!(
+            download_status_error(429, &empty),
+            "GitHub rate limit reached. Please try again later."
+        );
+
+        let retry_secs = header_map(&[("retry-after", "45")]);
+        assert_eq!(
+            download_status_error(429, &retry_secs),
+            "GitHub rate limit reached. Try again in about 45 seconds."
+        );
+
+        let retry_mins = header_map(&[("retry-after", "90")]);
+        assert_eq!(
+            download_status_error(429, &retry_mins),
+            "GitHub rate limit reached. Try again in about 2 minutes."
+        );
+
+        // 403 with exhausted rate-limit header is treated as rate-limited.
+        let rl_403 = header_map(&[("x-ratelimit-remaining", "0")]);
+        assert!(download_status_error(403, &rl_403).contains("rate limit"));
+
+        // 403 without rate-limit headers (e.g. proxy/firewall block) is not misreported as rate limit.
+        let blocked_403 = header_map(&[("x-ratelimit-remaining", "55")]);
+        assert_eq!(
+            download_status_error(403, &blocked_403),
+            "Download was blocked (HTTP 403)."
+        );
+
+        assert_eq!(
+            download_status_error(404, &empty),
+            "Update file not found on GitHub (HTTP 404)."
+        );
+        assert_eq!(
+            download_status_error(502, &empty),
+            "Download failed (HTTP 502)."
+        );
+    }
+
+    #[test]
+    fn releases_cache_round_trips_and_ignores_invalid_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "filefly-etag-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_path = dir.join("update-cache.json");
+
+        assert!(load_releases_cache(&cache_path).is_none());
+
+        let releases = vec![release(
+            "v2026.12.9",
+            false,
+            false,
+            vec![asset("FileFlyInstaller.exe", Some("sha256:abc"))],
+        )];
+        save_releases_cache(&cache_path, "W/\"etag-123\"", &releases);
+
+        let loaded = load_releases_cache(&cache_path).expect("saved cache should load");
+        assert_eq!(loaded.etag, "W/\"etag-123\"");
+        assert_eq!(loaded.releases.len(), 1);
+        assert_eq!(loaded.releases[0].tag_name, "v2026.12.9");
+        assert_eq!(loaded.releases[0].assets[0].name, "FileFlyInstaller.exe");
+
+        // Corrupt JSON is ignored cleanly.
+        fs::write(&cache_path, b"{not valid json").unwrap();
+        assert!(load_releases_cache(&cache_path).is_none());
+
+        // Empty ETag is rejected so we never send an empty If-None-Match header.
+        save_releases_cache(&cache_path, "   ", &releases);
+        assert!(load_releases_cache(&cache_path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

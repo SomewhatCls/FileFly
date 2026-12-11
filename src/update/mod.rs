@@ -27,7 +27,7 @@ pub(crate) fn sweep_old_update_files() {}
 pub(crate) use msstore::StorePendingUpdates;
 
 use crate::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const REPO: &str = "SomewhatCls/FileFly";
@@ -105,15 +105,21 @@ impl UpdateProgress {
 
 #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// `Completed` is only constructed by `msstore-updater`, Linux AppImage fallback, or debug mock mode;
+// `Canceled` is only constructed by `msstore-updater`.
+#[allow(dead_code)]
 pub(crate) enum UpdateInstallOutcome {
     Completed,
-    #[allow(dead_code)]
     Canceled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum UpdateState {
     Idle,
+    #[cfg_attr(
+        not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))),
+        allow(dead_code)
+    )]
     Checking,
     UpToDate,
     Available(UpdateInfo),
@@ -142,7 +148,7 @@ pub(crate) enum WhatsNew {
     Failed(String),
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Release {
     #[allow(dead_code)]
     pub(super) tag_name: String,
@@ -160,7 +166,7 @@ pub(super) struct Release {
     pub(super) body: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Asset {
     #[allow(dead_code)]
     pub(super) name: String,

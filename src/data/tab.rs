@@ -32,9 +32,17 @@ impl Notice {
     pub(crate) fn error(text: impl Into<String>) -> Self {
         Self { kind: NoticeKind::Error, text: text.into(), button: None }
     }
+    #[cfg_attr(
+        not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))),
+        allow(dead_code)
+    )]
     pub(crate) fn info(text: impl Into<String>) -> Self {
         Self { kind: NoticeKind::Info, text: text.into(), button: None }
     }
+    #[cfg_attr(
+        not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))),
+        allow(dead_code)
+    )]
     pub(crate) fn with_button(mut self, label: impl Into<String>, action: Action) -> Self {
         self.button = Some(NoticeButton { label: label.into(), action });
         self

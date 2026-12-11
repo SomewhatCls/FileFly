@@ -69,6 +69,10 @@ pub(crate) enum AppMsg {
         open: Option<PathBuf>,
     },
     /// The "Check for updates" request finished (None = already up to date).
+    #[cfg_attr(
+        not(any(feature = "github-updater", all(windows, feature = "msstore-updater"))),
+        allow(dead_code)
+    )]
     UpdateChecked { announce: bool, result: Result<Option<UpdateInfo>, String> },
     /// Ongoing file operations have finished cleaning up; ready to hand off to the updater backend.
     #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
