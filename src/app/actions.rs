@@ -57,9 +57,16 @@ impl Explorer {
             Action::NewTabAt(p) => self.new_tab(Place::from_path(p)),
             Action::Refresh => match self.win.tabs[ti].page {
                 Some(Page::RecycleBin) => self.load_trash(ti),
-                Some(Page::Settings) => self.refresh_drives(),
+                Some(Page::Settings) => {
+                    self.core.default_on = default_app::is_default();
+                    self.refresh_drives();
+                }
                 Some(Page::Licenses) => {}
-                None => { self.core.reindex_force = true; self.load_tab(ti); }
+                None => {
+                    self.core.reindex_force = true;
+                    self.load_tab(ti);
+                    self.win.tabs[ti].search_query.clear(); // rerun an active search
+                }
             },
             Action::NewTab => {
                 let home = dirs::home_dir().unwrap_or_else(|| self.win.tabs[ti].dir.clone());
@@ -80,6 +87,7 @@ impl Explorer {
                     }
                     self.win.ui.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if i < self.win.tabs.len() {
+                    let prev_active_id = self.win.tabs[self.win.active].id;
                     let closed_id = self.win.tabs[i].id;
                     self.win.tabs.remove(i);
                     if self.win.active >= self.win.tabs.len() {
@@ -90,15 +98,22 @@ impl Explorer {
                     if let Some(t) = self.win.tiles.take() {
                         self.win.tiles = remove_leaf(t, closed_id);
                     }
-                    self.on_active_changed();
-                    self.fix_tiles();
+                    let switched_in_tiles = self.fix_tiles();
+                    if !switched_in_tiles {
+                        self.on_active_changed();
+                        if self.win.tabs[self.win.active].id != prev_active_id {
+                            self.refresh_tab(self.win.active, None);
+                        }
+                    }
                 }
             }
             Action::ClosePane(id) => {
                 if let Some(t) = self.win.tiles.take() {
                     self.win.tiles = remove_leaf(t, id);
                 }
-                self.fix_tiles();
+                if !self.fix_tiles() {
+                    self.on_active_changed();
+                }
             }
             Action::NewWindow(dir, at) => {
                 let dir = dir
@@ -244,7 +259,7 @@ impl Explorer {
                     Ok(()) => {
                         if let Some(ix) = &self.core.indexer { ix.invalidate(&p); }
                         self.win.tabs[ti].select_only(dest);
-                        self.load_tab(ti);
+                        self.reload_visible_same_dir(ti);
                         self.win.tabs[ti].search_query.clear(); // rerun an active search
                     }
                     // Protected location (Program Files, ...): ask for administrator rights right
@@ -464,7 +479,7 @@ impl Explorer {
                 match fs::create_dir(&target) {
                     Ok(()) => {
                         self.win.tabs[ti].pending_rename = Some(target);
-                        self.load_tab(ti);
+                        self.reload_visible_same_dir(ti);
                     }
                     Err(e) => {
                         let msg = format!("Could not create folder: {e}");
@@ -482,7 +497,7 @@ impl Explorer {
                 match File::create_new(&target) {
                     Ok(_) => {
                         self.win.tabs[ti].pending_rename = Some(target);
-                        self.load_tab(ti);
+                        self.reload_visible_same_dir(ti);
                     }
                     Err(e) => {
                         let message = format!("Could not create file: {e}");

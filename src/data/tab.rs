@@ -135,7 +135,11 @@ pub(crate) struct Tab {
     /// Normalized query the current search job was started for (see `Explorer::pump_search`).
     pub(crate) search_query: String,
     pub(crate) chosen_search_scope: SearchScope,
-    pub(crate) current_search_scope: SearchScope
+    pub(crate) current_search_scope: SearchScope,
+    /// Debounce of live listing refreshes caused by file changes in this tab's folder.
+    pub(crate) list_debounce: Debounce,
+    /// When this tab's listing (folder or Recycle Bin) was last kicked off.
+    pub(crate) last_loaded: Option<Instant>,
 }
 
 /// Stable 64-bit key of a path for `Tab::search_lookup`.
@@ -189,6 +193,8 @@ impl Tab {
             search_query: String::new(),
             chosen_search_scope: SearchScope::CurrentDir,
             current_search_scope: SearchScope::CurrentDir,
+            list_debounce: Debounce::default(),
+            last_loaded: None,
         }
     }
 

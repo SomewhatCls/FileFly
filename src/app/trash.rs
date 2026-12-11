@@ -36,6 +36,7 @@ impl Explorer {
         tr.seq += 1;
         tr.loading = true;
         let (id, seq) = (tab.id, tr.seq);
+        tab.last_loaded = Some(Instant::now());
         let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
         std::thread::spawn(move || {
             let result = trash_bin::load(fmt);

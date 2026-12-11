@@ -35,17 +35,16 @@ impl Explorer {
         if i != self.win.active || shown {
             self.win.active = i;
             self.on_active_changed();
-            if shown {
-                self.load_tab(i);
-            }
+            self.refresh_tab(i, None);
         }
     }
 
     /// Keeps the tile tree consistent: drops panes whose tab is gone, turns a lone pane back into the
-    /// normal view, and makes sure the focused tab is one of the visible ones.
-    pub(crate) fn fix_tiles(&mut self) {
+    /// normal view, and makes sure the focused tab is one of the visible ones. Returns whether it
+    /// switched the active tab (and refreshed it).
+    pub(crate) fn fix_tiles(&mut self) -> bool {
         let Some(tree) = self.win.tiles.take() else {
-            return;
+            return false;
         };
         let mut ids = Vec::new();
         tree.leaf_ids(&mut ids);
@@ -56,16 +55,18 @@ impl Explorer {
             }
         }
         let Some(tree) = tree else {
-            return;
+            return false;
         };
         if let Tile::Leaf(id) = &tree {
             if let Some(i) = self.win.tabs.iter().position(|t| t.id == *id) {
                 if i != self.win.active {
                     self.win.active = i;
                     self.on_active_changed();
+                    self.refresh_tab(i, None);
+                    return true;
                 }
             }
-            return; // a single pane is just the normal view
+            return false; // a single pane is just the normal view
         }
         let active_id = self.win.tabs[self.win.active].id;
         let first = tree.first_leaf();
@@ -75,8 +76,11 @@ impl Explorer {
             if let Some(i) = self.win.tabs.iter().position(|t| t.id == first) {
                 self.win.active = i;
                 self.on_active_changed();
+                self.refresh_tab(i, None);
+                return true;
             }
         }
+        false
     }
 
     /// A tab was dropped on a pane (`Tile::drop_onto` decides what that means). Dropping a tab on its own pane
@@ -86,6 +90,7 @@ impl Explorer {
             return;
         };
         let mut target = target;
+        let mut revealed: Option<u64> = None;
         if dragged == target {
             if zone == DropZone::Center || self.win.tiles.is_some() {
                 return;
@@ -95,7 +100,10 @@ impl Explorer {
             let tabs = &self.win.tabs;
             let other = tabs.iter().skip(di + 1).chain(tabs.iter().take(di)).next().map(|t| t.id);
             target = match other {
-                Some(id) => id,
+                Some(id) => {
+                    revealed = Some(id);
+                    id
+                }
                 None => {
                     let id = self.core.next_tab_id;
                     self.core.next_tab_id += 1;
@@ -111,10 +119,16 @@ impl Explorer {
         self.win.tiles = Some(tree);
         if di != self.win.active {
             self.win.active = di;
+        }
+        self.refresh_tab(di, None);
+        if let Some(other_id) = revealed {
+            if let Some(oi) = self.win.tabs.iter().position(|t| t.id == other_id) {
+                self.refresh_tab(oi, None);
+            }
+        }
+        if !self.fix_tiles() {
             self.on_active_changed();
         }
-        self.load_tab(di);
-        self.fix_tiles();
     }
 
 
