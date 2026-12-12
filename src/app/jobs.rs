@@ -4,35 +4,70 @@ use crate::prelude::*;
 use std::io;
 
 impl Explorer {
-    pub(crate) fn job_started(&mut self, label: &str) {
-        self.core.jobs_running += 1;
-        self.core.job_label = label.to_owned();
-    }
-
-    pub(crate) fn job_finished(&mut self) {
-        self.core.jobs_running = self.core.jobs_running.saturating_sub(1);
-        if self.core.jobs_running == 0 {
-            self.core.job_label.clear();
+    /// Cancels an in-progress archive-open operation belonging to tab `ti` (e.g. when the user
+    /// switches directories or closes the tab).
+    pub(crate) fn cancel_tab_archive_open(&mut self, ti: usize) {
+        let Some(op_id) = self.win.tabs.get_mut(ti).and_then(|t| t.archive_open_op.take()) else {
+            return;
+        };
+        if let Some(op) = self.core.ops.iter_mut().find(|o| o.id == op_id) {
+            op.cancelling = true;
+            op.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    /// Unpacks `zip` in the background; when done, tab `ti` opens `zip\rel` (see `AppMsg::ArchiveReady`).
+    /// Unpacks `zip` in the background as a cancellable file-ops job with percentage progress;
+    /// when done, tab `ti` opens `zip\rel` if it has not navigated elsewhere (`AppMsg::ArchiveReady`).
     pub(crate) fn open_archive(&mut self, ti: usize, zip: PathBuf, rel: PathBuf) {
         if !self.core.extracting.insert(zip.clone()) {
             return; // already being opened (double click on a big archive)
         }
-        self.job_started("Opening archive…");
-        let tab = self.win.tabs[ti].id;
+        self.cancel_tab_archive_open(ti);
+        let zip_name = file_name_lossy(&zip);
+        let spec = OpSpec {
+            title: format!("Opening “{}”", truncate(&zip_name, 34)),
+            from: zip.display().to_string(),
+            to: "Temporary folder".to_owned(),
+            cancelable: true,
+        };
+        let (op, progress) = self.begin_op(spec);
+        progress.unpausable.store(true, std::sync::atomic::Ordering::Relaxed);
+        progress.total_items.store(1, std::sync::atomic::Ordering::Relaxed);
+        progress.set_current(&zip_name);
+        lock_op_paths(&mut self.core.ops, op, [zip.clone()]);
+
+        let tab_state = &mut self.win.tabs[ti];
+        tab_state.nav_seq += 1;
+        tab_state.archive_open_op = Some(op);
+        let (tab, seq) = (tab_state.id, tab_state.nav_seq);
         let target = if rel.as_os_str().is_empty() { zip.clone() } else { zip.join(&rel) };
         let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mount_archive(&zip).map(|_| ()).map_err(|e| format!("Could not open the archive: {e}"))
-            }))
-            .unwrap_or_else(|_| Err("Could not open the archive: unexpected failure.".to_owned()));
-            let _ = tx.send(AppMsg::ArchiveReady { tab, zip, target, result });
-            ui.wake();
-        });
+        let zip_for_err = zip.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("open-archive".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mount_archive(&zip, Some(&*progress))
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("unexpected failure.")));
+                let result = match result {
+                    Ok(_) => {
+                        progress.done_items.store(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(e) if crate::fsops::is_cancelled(&e) => Err(None),
+                    Err(e) => Err(Some(format!("Could not open the archive: {e}"))),
+                };
+                let _ = tx.send(AppMsg::ArchiveReady { op, tab, seq, zip, target, result });
+                ui.wake();
+            })
+        {
+            self.core.ops.retain(|o| o.id != op);
+            self.core.extracting.remove(&zip_for_err);
+            self.win.tabs[ti].archive_open_op = None;
+            self.win.tabs[ti].loading = false;
+            self.win.tabs[ti].error(format!("Could not open the archive: {e}"));
+        }
     }
 
     /// "Compress to ZIP file": one zip next to the items, named after the item (or the folder when

@@ -55,8 +55,7 @@ impl Explorer {
             self.core.ops.iter().filter(|o| o.hidden && self.is_focus_window()).map(|o| (o.id, o.title.clone(), crate::ui::ops_dialog::op_target(o))).collect();
         // The longest an item name gets before it is cut off with "…".
         let name_limit = m.accessibility_scale * 160.0;
-        let busy = self.core.jobs_running > 0 || tab.loading || tab.trash.as_ref().is_some_and(|t| t.loading);
-        let job = self.core.job_label.clone();
+        let busy = tab.loading || tab.trash.as_ref().is_some_and(|t| t.loading);
         let mut reopen: Vec<u64> = Vec::new();
         let clip = self.core.clipboard.as_ref().map(|(p, cut)| {
             let what = if p.len() == 1 {
@@ -95,13 +94,6 @@ impl Explorer {
                     }
                     if busy {
                         spinner(ui, m.font, pal.text_secondary);
-                        if !job.is_empty() {
-                            ui.label(
-                                RichText::new(job)
-                                    .color(pal.text_secondary)
-                                    .size(m.font * 0.93),
-                            );
-                        }
                     }
 
                     if let [(id, title, target)] = ops.as_slice() {

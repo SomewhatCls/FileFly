@@ -490,7 +490,7 @@ fn op_panel(ui: &mut Ui, m: &Metrics, pal: &Palette, op: &mut ActiveOp, width: f
     let has_details = op.cancelable || tb > 0 || ti > 0;
     if op.expanded {
         ui.add_space(m.pad);
-        if !preparing && (by_items || tb > 0 || op.speed > 0.0 || !op.history.is_empty()) {
+        if !preparing && (by_items || tb > 0) {
             let paused_settled = op.progress.is_paused_settled();
             speed_graph(ui, m, pal, op, now, paused_settled);
             ui.add_space(m.pad * 0.6);

@@ -126,9 +126,12 @@ impl ActiveOp {
     /// Takes a speed sample about four times a second (bytes/s, or items/s when an operation
     /// counts no bytes) and advances the continuous scroll phase between samples.
     pub(crate) fn sample(&mut self, now: Instant) {
-        if self.progress.preparing.load(AO::Relaxed) {
-            // While calculating sizes, no transfer is happening yet: don't collect samples and keep
-            // `last_t`/`last_bytes` fresh so the first real sample starts cleanly when work begins.
+        let tb = self.progress.total_bytes.load(AO::Relaxed);
+        let ti = self.progress.total_items.load(AO::Relaxed);
+        let determinate = tb > 0 || ti > 1;
+        if self.progress.preparing.load(AO::Relaxed) || !determinate {
+            // While calculating sizes or during indeterminate work (no byte/item progress yet),
+            // don't collect samples or scroll the speed graph.
             self.speed = 0.0;
             self.history.clear();
             self.graph_phase = 0.0;

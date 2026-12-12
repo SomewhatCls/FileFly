@@ -218,13 +218,20 @@ impl Explorer {
                         }
                     }
                 }
-                AppMsg::ArchiveReady { tab, zip, target, result } => {
+                AppMsg::ArchiveReady { op, tab, seq, zip, target, result } => {
+                    self.core.ops.retain(|o| o.id != op);
                     self.core.extracting.remove(&zip);
-                    self.job_finished();
                     if let Some(ti) = self.win.tabs.iter().position(|t| t.id == tab) {
-                        match result {
-                            Ok(()) => self.navigate(ti, target),
-                            Err(e) => self.win.tabs[ti].error(e),
+                        if self.win.tabs[ti].archive_open_op == Some(op) {
+                            self.win.tabs[ti].archive_open_op = None;
+                        }
+                        if self.win.tabs[ti].nav_seq == seq {
+                            self.win.tabs[ti].loading = false;
+                            match result {
+                                Ok(()) => self.navigate(ti, target),
+                                Err(Some(e)) => self.win.tabs[ti].error(e),
+                                Err(None) => {} // cancelled
+                            }
                         }
                     }
                 }
