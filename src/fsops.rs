@@ -1334,6 +1334,77 @@ fn zip_uncompressed_total(zip: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
+/// Parses total uncompressed bytes from `bsdtar -tvf` / GNU `tar -tvf` listing output.
+fn parse_tar_list_bytes(stdout: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut total = 0u64;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('d') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let _mode = parts.next()?;
+        let col1 = parts.next()?;
+        // GNU tar: `-rw-r--r-- user/group 12345 ...` (size at col 2)
+        // bsdtar:  `-rw-rw-r-- 0 user group 12345 ...` (size at col 4)
+        let size_str = if col1.contains('/') {
+            parts.next()
+        } else {
+            let _owner = parts.next();
+            let _group = parts.next();
+            parts.next()
+        };
+        if let Some(sz) = size_str.and_then(|s| s.parse::<u64>().ok()) {
+            total = total.saturating_add(sz);
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Measures total uncompressed bytes of any supported archive (`.zip`, `.7z`, `.rar`, `.tar.*`).
+/// Uses the fast pure-Rust ZIP Central Directory reader for `.zip`, and falls back to `bsdtar -tvf`
+/// / `tar -tvf` for other formats (cancellable via `prog`).
+fn archive_uncompressed_total(archive: &Path, prog: &OpProgress) -> io::Result<Option<u64>> {
+    if archive_kind(archive) == ArchiveKind::Zip {
+        if let Some(total) = zip_uncompressed_total(archive) {
+            return Ok(Some(total));
+        }
+    }
+    let mut candidates: Vec<Command> = Vec::new();
+    #[cfg(windows)]
+    {
+        let mut c = tool(system_tar());
+        c.arg("-tvf").arg(archive);
+        candidates.push(c);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = tool("tar");
+        c.arg("-tvf").arg(archive);
+        candidates.push(c);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut c = tool("bsdtar");
+        c.arg("-tvf").arg(archive);
+        candidates.push(c);
+        if archive_kind(archive) == ArchiveKind::Tar {
+            let mut c = tool("tar");
+            c.arg("-tvf").arg(archive);
+            candidates.push(c);
+        }
+    }
+    for mut cmd in candidates {
+        match output_cancellable(&mut cmd, prog, None) {
+            Ok(out) if out.status.success() => return Ok(parse_tar_list_bytes(&out.stdout)),
+            Err(e) if is_cancelled(&e) => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
 /// Sums the bytes written so far under `dir`, stopping early if `budget` elapses so polling never
 /// slows down extraction on archives with tens of thousands of tiny files.
 fn extracted_bytes_so_far(dir: &Path, budget: Duration) -> Option<u64> {
@@ -1629,17 +1700,31 @@ pub fn extract_zip(zip: &Path, dest: &Path, prog: Option<&OpProgress>) -> io::Re
         journal_settle(&tmp);
         return Err(e);
     }
-    let watch = prog.and_then(|p| {
-        if archive_kind(zip) != ArchiveKind::Zip {
-            return None;
-        }
-        let expected = zip_uncompressed_total(zip)?;
-        let base_done = p.done_bytes.load(std::sync::atomic::Ordering::Relaxed);
-        if p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            p.total_bytes.store(expected, std::sync::atomic::Ordering::Relaxed);
-        }
-        Some((tmp.as_path(), base_done, expected))
-    });
+    let watch = if let Some(p) = prog {
+        let already_known = p.total_bytes.load(AO::Relaxed) > 0;
+        let expected = if already_known {
+            None
+        } else {
+            p.preparing.store(true, AO::Relaxed);
+            let measured = archive_uncompressed_total(zip, p);
+            p.preparing.store(false, AO::Relaxed);
+            match measured {
+                Ok(v) => v,
+                Err(e) => {
+                    remove_temp(&tmp);
+                    journal_settle(&tmp);
+                    return Err(e);
+                }
+            }
+        };
+        expected.map(|exp| {
+            let base_done = p.done_bytes.load(AO::Relaxed);
+            p.total_bytes.store(exp, AO::Relaxed);
+            (tmp.as_path(), base_done, exp)
+        })
+    } else {
+        None
+    };
     let result = run_first_available(extract_tools(zip, &tmp), prog, watch).and_then(|_| {
         if let (Some(p), Some((_, base_done, expected))) = (prog, watch) {
             p.done_bytes
@@ -1666,17 +1751,31 @@ pub fn extract_zip_staged(zip: &Path, target: &Path, prog: Option<&OpProgress>) 
         journal_settle(&tmp);
         return Err(e);
     }
-    let watch = prog.and_then(|p| {
-        if archive_kind(zip) != ArchiveKind::Zip {
-            return None;
-        }
-        let expected = zip_uncompressed_total(zip)?;
-        let base_done = p.done_bytes.load(std::sync::atomic::Ordering::Relaxed);
-        if p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            p.total_bytes.store(expected, std::sync::atomic::Ordering::Relaxed);
-        }
-        Some((tmp.as_path(), base_done, expected))
-    });
+    let watch = if let Some(p) = prog {
+        let already_known = p.total_bytes.load(AO::Relaxed) > 0;
+        let expected = if already_known {
+            None
+        } else {
+            p.preparing.store(true, AO::Relaxed);
+            let measured = archive_uncompressed_total(zip, p);
+            p.preparing.store(false, AO::Relaxed);
+            match measured {
+                Ok(v) => v,
+                Err(e) => {
+                    remove_temp(&tmp);
+                    journal_settle(&tmp);
+                    return Err(e);
+                }
+            }
+        };
+        expected.map(|exp| {
+            let base_done = p.done_bytes.load(AO::Relaxed);
+            p.total_bytes.store(exp, AO::Relaxed);
+            (tmp.as_path(), base_done, exp)
+        })
+    } else {
+        None
+    };
     if let Err(e) = run_first_available(extract_tools(zip, &tmp), prog, watch) {
         remove_temp(&tmp);
         journal_settle(&tmp);
