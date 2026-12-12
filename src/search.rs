@@ -17,6 +17,10 @@ impl Debounce {
     pub(crate) fn pending(&self) -> bool {
         self.first.is_some()
     }
+    pub(crate) fn clear(&mut self) {
+        self.first = None;
+        self.last = None;
+    }
     pub(crate) fn ready(&mut self, quiet: Duration, max: Duration) -> bool {
         if let (Some(f), Some(l)) = (self.first, self.last) {
             if l.elapsed() >= quiet || f.elapsed() >= max {

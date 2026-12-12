@@ -105,11 +105,28 @@ impl Explorer {
                         if let Some(tr) = t.trash.as_mut() {
                             if tr.seq == seq {
                                 tr.loading = false;
+                                let prev_selected: HashSet<_> = tr
+                                    .selected
+                                    .iter()
+                                    .filter_map(|&i| tr.rows.get(i).map(|r| r.item.id.clone()))
+                                    .collect();
+                                let prev_anchor = tr
+                                    .anchor
+                                    .and_then(|i| tr.rows.get(i).map(|r| r.item.id.clone()));
                                 tr.selected.clear();
                                 tr.anchor = None;
                                 match result {
                                     Ok(rows) => {
+                                        tr.error = None;
                                         tr.rows = rows;
+                                        for (i, r) in tr.rows.iter().enumerate() {
+                                            if prev_selected.contains(&r.item.id) {
+                                                tr.selected.insert(i);
+                                            }
+                                            if prev_anchor.as_ref() == Some(&r.item.id) {
+                                                tr.anchor = Some(i);
+                                            }
+                                        }
                                         index_trash_dirs(tr);
                                         // Folder sizes: the old value from the index at once, with a
                                         // spinner; the scan (see `start_indexing`) refreshes it.
@@ -161,12 +178,14 @@ impl Explorer {
                     }
                     // Refresh every pane on screen: a paste may have landed in a neighbouring pane.
                     for ti in self.visible_tabs() {
-                        if self.win.tabs[ti].trash.is_some() {
-                            self.load_trash(ti);
-                        } else {
-                            self.load_tab(ti);
-                            // forces pump_search to rerun an active search (results may be stale)
-                            self.win.tabs[ti].search_query.clear();
+                        match self.win.tabs[ti].page {
+                            Some(Page::RecycleBin) => self.load_trash(ti),
+                            None => {
+                                self.load_tab(ti);
+                                // forces pump_search to rerun an active search (results may be stale)
+                                self.win.tabs[ti].search_query.clear();
+                            }
+                            Some(Page::Settings | Page::Licenses) => {}
                         }
                     }
                 }
@@ -234,7 +253,7 @@ impl Explorer {
                         }
                     }
                     for ti in self.visible_tabs() {
-                        if self.win.tabs[ti].trash.is_none() {
+                        if self.win.tabs[ti].page.is_none() {
                             self.load_tab(ti);
                             self.win.tabs[ti].search_query.clear(); // rerun an active search
                         }
@@ -317,12 +336,14 @@ impl Explorer {
     /// Reloads every pane on screen of the window (a paste may have landed in a neighbouring pane).
     fn refresh_visible_tabs(&mut self) {
         for ti in self.visible_tabs() {
-            if self.win.tabs[ti].trash.is_some() {
-                self.load_trash(ti);
-            } else {
-                self.load_tab(ti);
-                // forces pump_search to rerun an active search (results may be stale)
-                self.win.tabs[ti].search_query.clear();
+            match self.win.tabs[ti].page {
+                Some(Page::RecycleBin) => self.load_trash(ti),
+                None => {
+                    self.load_tab(ti);
+                    // forces pump_search to rerun an active search (results may be stale)
+                    self.win.tabs[ti].search_query.clear();
+                }
+                Some(Page::Settings | Page::Licenses) => {}
             }
         }
     }
@@ -352,7 +373,14 @@ impl Explorer {
         for p in &changed {
             let Some(ix) = &self.core.indexer else { break };
             if p.as_os_str().is_empty() {
-                let dirs: Vec<PathBuf> = self.each_window().iter().map(|w| w.tabs[w.active].dir.clone()).collect();
+                let mut dirs: Vec<PathBuf> = Vec::new();
+                for w in self.each_window() {
+                    for ti in w.visible_tabs() {
+                        if w.tabs[ti].page.is_none() && !dirs.contains(&w.tabs[ti].dir) {
+                            dirs.push(w.tabs[ti].dir.clone());
+                        }
+                    }
+                }
                 dirs.iter().for_each(|d| ix.invalidate_tree(d));
             } else if !p.starts_with(&self.core.index_dir) {
                 ix.invalidate(p);
@@ -364,6 +392,28 @@ impl Explorer {
                 ex.apply_index_msgs(&sizes);
                 ex.apply_changes(&changed);
             });
+        }
+
+        // External Recycle Bin changes detected by `trash_bin::start_index`: refresh any visible bin tab
+        // (minimized windows catch up automatically when they regain focus).
+        let trash_gen = trash_bin::change_gen();
+        if trash_gen != self.core.trash_gen {
+            self.core.trash_gen = trash_gen;
+            for i in 0..self.windows.len() {
+                let minimized = self
+                    .ctx
+                    .input_for(self.windows[i].vid, |inp| inp.viewport().minimized.unwrap_or(false));
+                if minimized {
+                    continue;
+                }
+                self.with_window(i, |ex| {
+                    for ti in ex.visible_tabs() {
+                        if ex.win.tabs[ti].page == Some(Page::RecycleBin) {
+                            ex.load_trash(ti);
+                        }
+                    }
+                });
+            }
         }
 
         // What other processes handed over: a tab dragged from one of their windows arrives as a new tab, a folder
@@ -394,9 +444,30 @@ impl Explorer {
         }
         let mut reindex_force = false;
         for i in 0..self.windows.len() {
+            let minimized = self
+                .ctx
+                .input_for(self.windows[i].vid, |inp| inp.viewport().minimized.unwrap_or(false));
+            if minimized {
+                continue; // focus regain refreshes every visible tab once the window is restored
+            }
+            let live = window_is_live(&self.ctx, self.windows[i].vid);
+            let (list_quiet, list_max) = if live {
+                (Duration::from_millis(250), Duration::from_millis(1500))
+            } else {
+                (Duration::from_secs(2), Duration::from_secs(5))
+            };
             self.with_window(i, |ex| {
-                if ex.win.list_debounce.ready(Duration::from_millis(250), Duration::from_millis(1500)) {
-                    ex.load_tab(ex.win.active);
+                let mut any_list_pending = false;
+                for ti in ex.visible_tabs() {
+                    if ex.win.tabs[ti].page.is_some() {
+                        ex.win.tabs[ti].list_debounce.clear();
+                        continue;
+                    }
+                    if ex.win.tabs[ti].list_debounce.ready(list_quiet, list_max) {
+                        ex.load_tab(ti);
+                    } else if ex.win.tabs[ti].list_debounce.pending() {
+                        any_list_pending = true;
+                    }
                 }
                 // Long quiet period for sizes: a download writing to a folder must not trigger a rescan every few ms.
                 if ex.win.size_debounce.ready(Duration::from_millis(1500), Duration::from_secs(10)) {
@@ -409,7 +480,7 @@ impl Explorer {
                         reindex_force = true; // something below the folder changed: sizes really are stale
                     }
                 }
-                if ex.win.list_debounce.pending() || ex.win.size_debounce.pending() {
+                if any_list_pending || ex.win.size_debounce.pending() {
                     crate::app::windows::repaint_window(&ex.win.ui, ex.win.vid, Duration::from_millis(250));
                 }
             });
@@ -502,24 +573,37 @@ impl Explorer {
         }
     }
 
-    /// Live updates from the file watcher: a change in the folder this window shows refreshes its listing,
-    /// a change deeper below it only its folder sizes.
+    /// Live updates from the file watcher: a change in any folder visible in this window refreshes
+    /// that pane's listing, a change deeper below it only its folder sizes.
     fn apply_changes(&mut self, changed: &[PathBuf]) {
-        let dir = self.win.tabs[self.win.active].dir.clone();
+        if changed.is_empty() {
+            return;
+        }
+        let visible = self.visible_tabs();
         for p in changed {
             if p.as_os_str().is_empty() {
-                // Too many changes to list: refresh everything.
-                self.win.list_debounce.poke();
+                // Too many changes to list: refresh every visible folder pane.
+                for &ti in &visible {
+                    if self.win.tabs[ti].page.is_none() {
+                        self.win.tabs[ti].list_debounce.poke();
+                    }
+                }
                 self.win.size_debounce.poke();
                 continue;
             }
             if p.starts_with(&self.core.index_dir) {
                 continue; // our own cache file
             }
-            if p.parent() == Some(dir.as_path()) || *p == dir {
-                self.win.list_debounce.poke();
-            } else if p.starts_with(&dir) {
-                self.win.size_debounce.poke();
+            for &ti in &visible {
+                let tab = &mut self.win.tabs[ti];
+                if tab.page.is_some() {
+                    continue;
+                }
+                if p.parent() == Some(tab.dir.as_path()) || *p == tab.dir {
+                    tab.list_debounce.poke();
+                } else if p.starts_with(&tab.dir) {
+                    self.win.size_debounce.poke();
+                }
             }
         }
     }

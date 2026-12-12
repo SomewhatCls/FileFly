@@ -236,9 +236,10 @@ impl Inner {
         self.current = Some(dir.to_path_buf());
 
         if self.sink.is_none() {
-            // Only the folder on screen needs a watch; the rest would just cause needless refreshes.
-            let (keep, old): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut self.groups).into_iter().partition(|g| g.anchor == dir);
+            // Only the folders on screen need a watch; the rest would just cause needless refreshes.
+            let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.groups)
+                .into_iter()
+                .partition(|g| self.shown.contains(&g.anchor));
             self.groups = keep;
             for g in &old {
                 self.drop_group(g, false);

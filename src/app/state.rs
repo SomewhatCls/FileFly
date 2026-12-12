@@ -81,6 +81,8 @@ pub(crate) struct Core {
     /// files with the same name.
     pub(crate) deferred_extracts: Vec<PastePlan>,
     pub(crate) paste_reg: PasteRegistry,
+    /// Last Recycle Bin watcher generation observed by `pump_core`.
+    pub(crate) trash_gen: u64,
 }
 
 /// Progress of the resize that makes eframe refit its surface after a live frame change.
@@ -107,10 +109,11 @@ pub(crate) struct Window {
     pub(crate) fresh: bool,
     /// True once `host_frame` has declared this window's viewport to eframe.
     pub(crate) declared: bool,
+    /// Last observed OS focus state of this window (`None` until first focused, to skip initial load).
+    pub(crate) was_focused: Option<bool>,
     /// The shared egui context (every window draws into the same one). Threads must use `Core::waker`.
     pub(crate) ui: egui::Context,
-    /// Debounce of live listing refreshes and of folder-size rescans caused by file changes.
-    pub(crate) list_debounce: Debounce,
+    /// Debounce of folder-size rescans caused by file changes.
     pub(crate) size_debounce: Debounce,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -223,8 +226,8 @@ impl Window {
             native: None,
             fresh: true,
             declared: false,
+            was_focused: None,
             ui,
-            list_debounce: Debounce::default(),
             size_debounce: Debounce::default(),
             tabs: vec![tab],
             active: 0,
@@ -427,6 +430,7 @@ impl Explorer {
             extract_staging: Vec::new(),
             deferred_extracts: Vec::new(),
             paste_reg: PasteRegistry::default(),
+            trash_gen: trash_bin::change_gen(),
         };
         let first = Window::new(
             1,

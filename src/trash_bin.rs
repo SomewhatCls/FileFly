@@ -337,11 +337,17 @@ fn make_row(
 // What is really in the bin is the truth: `refresh_index` drops entries that are gone and adds
 // the ones that are missing (items trashed or restored by other programs, or while we were closed).
 
-static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+static WORKER: OnceLock<mpsc::Sender<bool>> = OnceLock::new();
 static SETTLED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static CHANGE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub use index::init as init_index;
+
+/// Monotonic counter bumped whenever the OS watcher observes a change in any Recycle Bin directory.
+pub fn change_gen() -> u64 {
+    CHANGE_GEN.load(Ordering::Relaxed)
+}
 
 /// The size index follows the folder-size indexer: without one, folder sizes are never summed,
 /// so nothing is tracked or shown. Turning it on syncs right away.
@@ -363,7 +369,7 @@ pub fn index_summary() -> Option<(u64, bool)> {
 
 fn poke() {
     if let Some(tx) = WORKER.get() {
-        let _ = tx.send(());
+        let _ = tx.send(false);
     }
 }
 
@@ -387,25 +393,32 @@ impl Drop for DeletionGuard {
 
 /// Starts (once) the thread that keeps the index in line with the bin: it syncs right away and
 /// whenever the bin's folders change (or a deletion settles), after the changes have been quiet
-/// for a moment. `repaint` wakes the UI afterwards so the sidebar shows the new value.
+/// for a moment. Watcher events also bump `change_gen()` so open Recycle Bin tabs refresh live.
+/// `repaint` wakes the UI afterwards so the sidebar and any open bin view update.
 pub fn start_index(repaint: impl Fn() + Send + 'static) {
-    use notify::{RecursiveMode, Watcher};
-    if !index_enabled() || WORKER.get().is_some() {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    if !SUPPORTED || WORKER.get().is_some() {
         return;
     }
     WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<()>();
-        let _ = tx.send(());
+        let (tx, rx) = mpsc::channel::<bool>();
+        let _ = tx.send(false);
         let wtx = tx.clone();
         std::thread::spawn(move || {
             // The watcher is only a "something changed" signal; the sync below finds out what.
-            let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-                let _ = wtx.send(());
+            let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res {
+                    if !matches!(ev.kind, EventKind::Access(_)) {
+                        let _ = wtx.send(true);
+                    }
+                }
             })
             .ok();
             let mut watched = HashSet::new();
-            while rx.recv().is_ok() {
-                while rx.recv_timeout(Duration::from_millis(400)).is_ok() {}
+            while let Ok(mut from_watcher) = rx.recv() {
+                while let Ok(more) = rx.recv_timeout(Duration::from_millis(400)) {
+                    from_watcher |= more;
+                }
                 if let Some(w) = watcher.as_mut() {
                     for dir in bin_dirs() {
                         if !watched.contains(&dir) && w.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
@@ -419,6 +432,9 @@ pub fn start_index(repaint: impl Fn() + Send + 'static) {
                 }
                 if settled {
                     index::clear_hints();
+                }
+                if from_watcher {
+                    CHANGE_GEN.fetch_add(1, Ordering::Relaxed);
                 }
                 repaint();
             }

@@ -320,14 +320,40 @@ fn fetch_recent_releases() -> Result<Vec<Release>, FetchError> {
     }
 }
 
+/// Matches Inno Setup uninstaller executable names (`unins000.exe`, `unins001.exe`, …).
+#[cfg(any(target_os = "windows", test))]
+fn is_inno_uninstaller_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(digits) = lower
+        .strip_prefix("unins")
+        .and_then(|rest| rest.strip_suffix(".exe"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// True on Windows when the running `FileFly.exe` sits beside an Inno Setup uninstaller
-/// (`unins000.exe`), meaning it was installed with the GitHub installer and can be live-patched.
+/// (`unins000.exe`, `unins001.exe`, …), meaning it was installed with the GitHub installer
+/// and can be live-patched.
 #[cfg(target_os = "windows")]
 fn has_inno_uninstaller() -> bool {
-    std::env::current_exe()
+    let Some(dir) = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
-        .unwrap_or(false)
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_inno_uninstaller_name)
+            && entry.path().is_file()
+    })
 }
 
 /// Returns the writable `.AppImage` path on Linux when running from an AppImage whose parent
@@ -807,6 +833,103 @@ fn download_and_stage_patch(
     Err("In-app updates are not supported on this platform.".to_owned())
 }
 
+/// Inno Setup uninstall subkey matching `AppId={{AF4C805D-3D3B-4FB3-B6A9-7FD8E872575C}` in
+/// `InstallerScript.iss`.
+#[cfg(target_os = "windows")]
+const INNO_UNINSTALL_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{AF4C805D-3D3B-4FB3-B6A9-7FD8E872575C}_is1";
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallScope {
+    AllUsers,
+    CurrentUser,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl InstallScope {
+    fn inno_arg(self) -> &'static str {
+        match self {
+            Self::AllUsers => "/ALLUSERS",
+            Self::CurrentUser => "/CURRENTUSER",
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_dir(path: &Path) -> String {
+    let simplified = dunce::simplified(path).to_string_lossy();
+    let trimmed = simplified.trim().trim_end_matches(['\\', '/']);
+    trimmed.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Decides which Inno Setup scope owns the running executable's directory so silent upgrades
+/// patch that exact installation instead of switching scopes or creating a side-by-side `unins001`.
+#[cfg(any(target_os = "windows", test))]
+fn resolve_install_scope(
+    exe_dir: &Path,
+    hklm_dir: Option<&Path>,
+    hkcu_dir: Option<&Path>,
+    program_files_dirs: &[PathBuf],
+) -> Option<InstallScope> {
+    let exe = normalize_windows_dir(exe_dir);
+    if exe.is_empty() {
+        return None;
+    }
+    let matches_hklm = hklm_dir.is_some_and(|d| normalize_windows_dir(d) == exe);
+    let matches_hkcu = hkcu_dir.is_some_and(|d| normalize_windows_dir(d) == exe);
+    let in_program_files = program_files_dirs.iter().any(|pf| {
+        let pf = normalize_windows_dir(pf);
+        !pf.is_empty() && (exe == pf || exe.starts_with(&format!("{pf}\\")))
+    });
+
+    match (matches_hklm, matches_hkcu) {
+        (true, false) => Some(InstallScope::AllUsers),
+        (false, true) => Some(InstallScope::CurrentUser),
+        (true, true) => Some(if in_program_files {
+            InstallScope::AllUsers
+        } else {
+            InstallScope::CurrentUser
+        }),
+        (false, false) => in_program_files.then_some(InstallScope::AllUsers),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_inno_install_dir(hive: winreg::HKEY) -> Option<PathBuf> {
+    use winreg::{RegKey, enums::KEY_READ};
+    let key = RegKey::predef(hive)
+        .open_subkey_with_flags(INNO_UNINSTALL_KEY, KEY_READ)
+        .ok()?;
+    let raw: String = key
+        .get_value("InstallLocation")
+        .or_else(|_| key.get_value("Inno Setup: App Path"))
+        .ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_install_scope() -> Option<InstallScope> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))?;
+    let hklm_dir = read_inno_install_dir(HKEY_LOCAL_MACHINE);
+    let hkcu_dir = read_inno_install_dir(HKEY_CURRENT_USER);
+    let program_files: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    resolve_install_scope(
+        &exe_dir,
+        hklm_dir.as_deref(),
+        hkcu_dir.as_deref(),
+        &program_files,
+    )
+}
+
 /// Launches the downloaded Windows installer silently. Call right before shutting down and
 /// exiting FileFly so the installer can replace `FileFly.exe` cleanly and relaunch it.
 #[cfg(target_os = "windows")]
@@ -823,14 +946,17 @@ pub(super) fn launch_windows_installer(path: &Path) -> Result<(), String> {
             .args(["/qb", "/norestart"])
             .spawn()
     } else {
-        Command::new(path)
-            .args([
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/CLOSEAPPLICATIONS",
-            ])
-            .spawn()
+        let mut cmd = Command::new(path);
+        cmd.args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+        ]);
+        if let Some(scope) = detect_install_scope() {
+            cmd.arg(scope.inno_arg());
+        }
+        cmd.spawn()
     };
 
     res.map(|_| ())
@@ -1104,5 +1230,77 @@ mod tests {
         assert!(load_releases_cache(&cache_path).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inno_uninstaller_name_matches_any_numbered_exe() {
+        assert!(is_inno_uninstaller_name("unins000.exe"));
+        assert!(is_inno_uninstaller_name("unins001.exe"));
+        assert!(is_inno_uninstaller_name("UNINS012.EXE"));
+        assert!(!is_inno_uninstaller_name("unins000.dat"));
+        assert!(!is_inno_uninstaller_name("unins.exe"));
+        assert!(!is_inno_uninstaller_name("unins000.exe.bak"));
+        assert!(!is_inno_uninstaller_name("uninstall.exe"));
+    }
+
+    #[test]
+    fn resolve_install_scope_matches_running_installation_hive() {
+        let pf = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        let hklm = Path::new(r"C:\Program Files\FileFly\");
+        let hkcu = Path::new(r"C:\Users\alice\AppData\Local\Programs\FileFly\");
+
+        // Running from All-Users install while a per-user install also exists.
+        assert_eq!(
+            resolve_install_scope(
+                Path::new(r"c:\program files\filefly"),
+                Some(hklm),
+                Some(hkcu),
+                &pf,
+            ),
+            Some(InstallScope::AllUsers)
+        );
+        // Running from per-user install while an All-Users install also exists.
+        assert_eq!(
+            resolve_install_scope(
+                Path::new(r"C:\Users\alice\AppData\Local\Programs\FileFly"),
+                Some(hklm),
+                Some(hkcu),
+                &pf,
+            ),
+            Some(InstallScope::CurrentUser)
+        );
+        // Custom directory registered only in HKLM.
+        assert_eq!(
+            resolve_install_scope(
+                Path::new(r"D:\Apps\FileFly"),
+                Some(Path::new(r"D:\Apps\FileFly\")),
+                None,
+                &pf,
+            ),
+            Some(InstallScope::AllUsers)
+        );
+        // Tie-break if both hives somehow point to the same folder.
+        assert_eq!(
+            resolve_install_scope(Path::new(r"C:\Program Files\FileFly"), Some(hklm), Some(hklm), &pf),
+            Some(InstallScope::AllUsers)
+        );
+        assert_eq!(
+            resolve_install_scope(Path::new(r"D:\Apps\FileFly"), Some(Path::new(r"D:\Apps\FileFly")), Some(Path::new(r"D:\Apps\FileFly")), &pf),
+            Some(InstallScope::CurrentUser)
+        );
+        // Missing registry keys: Program Files falls back to AllUsers, elsewhere lets Inno decide.
+        assert_eq!(
+            resolve_install_scope(Path::new(r"C:\Program Files\FileFly"), None, None, &pf),
+            Some(InstallScope::AllUsers)
+        );
+        assert_eq!(
+            resolve_install_scope(Path::new(r"D:\Apps\FileFly"), None, None, &pf),
+            None
+        );
+        assert_eq!(InstallScope::AllUsers.inno_arg(), "/ALLUSERS");
+        assert_eq!(InstallScope::CurrentUser.inno_arg(), "/CURRENTUSER");
     }
 }

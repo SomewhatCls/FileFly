@@ -6,8 +6,10 @@ impl Explorer {
     pub(crate) fn load_tab(&mut self, ti: usize) {
         let (show_hidden, fmt) = (self.core.settings.show_hidden, self.core.settings.date_format);
         let tab = &mut self.win.tabs[ti];
+        tab.list_debounce.clear();
         tab.load_gen += 1;
         tab.loading = true;
+        tab.last_loaded = Some(Instant::now());
         tab.notice = None;
         let (id, seq, dir) = (tab.id, tab.load_gen, tab.dir.clone());
         let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
@@ -20,6 +22,48 @@ impl Explorer {
             });
             ui.wake();
         });
+    }
+
+    /// Reloads a tab's visible listing in the background (folder or Recycle Bin) and keeps `Settings`
+    /// state in sync. Always skips tabs that are already loading; when `min_age` is `Some`, also skips
+    /// tabs loaded more recently than `min_age` (used on OS focus regain to avoid reloads on quick
+    /// focus bounces).
+    pub(crate) fn refresh_tab(&mut self, ti: usize, min_age: Option<Duration>) {
+        let Some(tab) = self.win.tabs.get(ti) else {
+            return;
+        };
+        let fresh = min_age.is_some_and(|age| tab.last_loaded.is_some_and(|t| t.elapsed() < age));
+        match tab.page {
+            None => {
+                if !tab.loading && !fresh {
+                    self.load_tab(ti);
+                }
+            }
+            Some(Page::RecycleBin) => {
+                let busy = tab.trash.as_ref().is_some_and(|tr| tr.loading);
+                if !busy && !fresh {
+                    self.load_trash(ti);
+                }
+            }
+            Some(Page::Settings) => {
+                self.core.default_on = default_app::is_default();
+            }
+            Some(Page::Licenses) => {}
+        }
+    }
+
+    /// Reloads tab `ti` and any other visible folder pane showing the same directory.
+    pub(crate) fn reload_visible_same_dir(&mut self, ti: usize) {
+        let dir = self.win.tabs[ti].dir.clone();
+        self.load_tab(ti);
+        for other in self.visible_tabs() {
+            if other != ti
+                && self.win.tabs[other].page.is_none()
+                && same_path(&self.win.tabs[other].dir, &dir)
+            {
+                self.load_tab(other);
+            }
+        }
     }
 
     pub(crate) fn reload_all(&mut self) {
@@ -183,13 +227,29 @@ impl Explorer {
     }
 
     pub(crate) fn on_active_changed(&mut self) {
-        // The folder of the window that changed goes last: it counts as the current one.
+        // Every visible folder pane of every window is watched; the active folder of the window that
+        // changed goes last so it counts as the most recently used one.
         let serial = self.win.serial;
         let mut dirs: Vec<PathBuf> = Vec::new();
-        for w in self.each_window().into_iter().filter(|w| w.serial != serial).chain(self.each_window().into_iter().filter(|w| w.serial == serial)) {
-            let d = w.tabs[w.active].dir.clone();
-            if !dirs.contains(&d) {
-                dirs.push(d);
+        let mut push_dir = |d: PathBuf| {
+            if let Some(pos) = dirs.iter().position(|x| x == &d) {
+                dirs.remove(pos);
+            }
+            dirs.push(d);
+        };
+        for w in self
+            .each_window()
+            .into_iter()
+            .filter(|w| w.serial != serial)
+            .chain(self.each_window().into_iter().filter(|w| w.serial == serial))
+        {
+            for ti in w.visible_tabs() {
+                if ti != w.active && w.tabs[ti].page.is_none() {
+                    push_dir(w.tabs[ti].dir.clone());
+                }
+            }
+            if w.tabs[w.active].page.is_none() {
+                push_dir(w.tabs[w.active].dir.clone());
             }
         }
         if let Some(w) = &self.core.watcher {

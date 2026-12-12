@@ -288,6 +288,7 @@ impl Explorer {
             return; // the only tab already is a window of its own
         }
         // Take the tab out; the source keeps at least one tab (a merge closes it right after).
+        let moved_active = ti == self.windows[fi].active;
         let moved = {
             let w = &mut self.windows[fi];
             let t = w.tabs.remove(ti);
@@ -307,8 +308,13 @@ impl Explorer {
         };
         if !only {
             self.with_window(fi, |ex| {
-                ex.on_active_changed();
-                ex.fix_tiles();
+                let switched_in_tiles = ex.fix_tiles();
+                if !switched_in_tiles {
+                    ex.on_active_changed();
+                    if moved_active {
+                        ex.refresh_tab(ex.win.active, None);
+                    }
+                }
             });
         }
         match target {
@@ -318,15 +324,23 @@ impl Explorer {
                 self.windows[i].active = self.windows[i].tabs.len() - 1;
                 self.focus = serial;
                 self.with_window(i, |ex| {
-                    ex.on_active_changed();
-                    ex.fix_tiles();
+                    let switched_in_tiles = ex.fix_tiles();
+                    if !switched_in_tiles {
+                        ex.on_active_changed();
+                        ex.refresh_tab(ex.win.active, None);
+                    }
                     ex.win.ui.send_viewport_cmd_to(ex.win.vid, egui::ViewportCommand::Focus);
                 });
             }
             None => {
+                let already_loaded = moved.load_gen > 0;
                 let serial = self.next_window;
                 self.next_window += 1;
                 self.push_window(serial, moved, at);
+                if already_loaded {
+                    let new_i = self.windows.len() - 1;
+                    self.with_window(new_i, |ex| ex.refresh_tab(0, None));
+                }
             }
         }
     }
@@ -531,6 +545,24 @@ impl Explorer {
         self.sync_system(&ctx, native.as_ref());
         self.win.native = native;
         self.track_window(&ctx);
+        let (focused, bounced) = ctx.input(|i| {
+            let mut lost = false;
+            let mut regained = false;
+            for e in &i.events {
+                match e {
+                    egui::Event::WindowFocused(false) => lost = true,
+                    egui::Event::WindowFocused(true) if lost => regained = true,
+                    _ => {}
+                }
+            }
+            (i.focused, regained)
+        });
+        let focus_regained = (self.win.was_focused == Some(false) && focused)
+            || (self.win.was_focused.is_some() && bounced);
+        if focused || self.win.was_focused.is_some() {
+            self.win.was_focused = Some(focused);
+        }
+
         let resize_cursor = if self.win.use_custom_window_frame {
             handle_resize(&ctx, &self.win.m)
         } else {
@@ -556,9 +588,12 @@ impl Explorer {
             }
         }
 
-        // Load tabs that are on screen but have never been read (restored session).
+        // Load tabs that are on screen but have never been read (restored session), or refresh
+        // every visible tab (including Recycle Bin and all tiled panes) when regaining OS focus.
         for ti in self.visible_tabs() {
-            if self.win.tabs[ti].load_gen == 0 {
+            if focus_regained {
+                self.refresh_tab(ti, Some(Duration::from_secs(1)));
+            } else if self.win.tabs[ti].load_gen == 0 {
                 self.load_tab(ti);
             }
         }

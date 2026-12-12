@@ -345,7 +345,7 @@ impl Explorer {
             if i != self.win.active && i < self.win.tabs.len() {
                 self.win.active = i;
                 self.on_active_changed();
-                self.load_tab(i); // the pane may have been out of date: only the focused folder is watched
+                self.refresh_tab(i, None);
             }
         }
         self.draw_type_ahead(ui, &panes);
