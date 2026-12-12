@@ -83,6 +83,12 @@ pub fn spawn_watcher(
         let mut last: Option<Vec<DriveInfo>> = None;
         loop {
             let (mut list, pending) = imp::poll(&mut state, c.network.load(Ordering::Relaxed));
+            #[cfg(debug_assertions)]
+            if let Some(mock) = crate::format::mock::mock_drive() {
+                if !list.iter().any(|d| d.mount_point == mock.mount_point) {
+                    list.push(mock);
+                }
+            }
             list.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
             if last.as_ref() != Some(&list) {
                 last = Some(list.clone());
@@ -116,6 +122,12 @@ pub fn load_drives(include_network: bool) -> Vec<DriveInfo> {
     loop {
         let (mut drives, pending) = imp::poll(&mut state, include_network);
         if !pending || Instant::now() >= deadline {
+            #[cfg(debug_assertions)]
+            if let Some(mock) = crate::format::mock::mock_drive() {
+                if !drives.iter().any(|d| d.mount_point == mock.mount_point) {
+                    drives.push(mock);
+                }
+            }
             drives.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
             return drives;
         }
