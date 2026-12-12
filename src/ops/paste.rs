@@ -195,6 +195,68 @@ impl Pasted {
     }
 }
 
+/// Finds the first file at or inside `src` whose size exceeds `limit` bytes.
+fn find_oversized_file(src: &Path, limit: u64, cancel: &impl Fn() -> bool) -> Option<(PathBuf, u64)> {
+    let md = fs::symlink_metadata(src).ok()?;
+    if md.is_file() {
+        return (md.len() > limit).then(|| (src.to_path_buf(), md.len()));
+    }
+    if md.is_dir() {
+        for entry in WalkDir::new(src).follow_links(false).into_iter().flatten() {
+            if cancel() {
+                return None;
+            }
+            if entry.file_type().is_file() {
+                if let Ok(m) = entry.metadata() {
+                    if m.len() > limit {
+                        return Some((entry.path(), m.len()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether `src` (or any file nested inside it) exceeds the destination filesystem's max
+/// single-file size (e.g. 4 GB on FAT32) before any bytes are copied.
+fn check_target_fs_file_size(src: &Path, dst: &Path, cancel: &impl Fn() -> bool) -> Result<(), String> {
+    let Some((fs_name, limit)) = max_file_size_for_path(dst) else {
+        return Ok(());
+    };
+    let Some((offender, size)) = find_oversized_file(src, limit, cancel) else {
+        return Ok(());
+    };
+    let src_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| src.display().to_string());
+    let max_text = format_size(limit);
+    let size_text = format_size(size);
+    if offender == src {
+        Err(format!("“{src_name}” ({size_text}) is too large for {fs_name} (max {max_text})."))
+    } else {
+        let file_name = offender
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| offender.display().to_string());
+        Err(format!(
+            "“{src_name}” contains “{file_name}” ({size_text}), which is too large for {fs_name} (max {max_text})."
+        ))
+    }
+}
+
+fn is_file_too_large_io(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(223) // ERROR_FILE_TOO_LARGE
+    }
+    #[cfg(not(windows))]
+    {
+        e.raw_os_error() == Some(27) // EFBIG
+    }
+}
+
 /// Pastes one item (with the park-and-restore dance for "Replace").
 pub(crate) fn paste_one(it: &PasteItem, cut: bool, prog: &OpProgress) -> Pasted {
     let name = it
@@ -202,6 +264,16 @@ pub(crate) fn paste_one(it: &PasteItem, cut: bool, prog: &OpProgress) -> Pasted 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Fail fast before copying or replacing anything if a file exceeds the target filesystem limit.
+    // Skip for same-volume moves, which are O(1) renames on the same filesystem.
+    if !(cut && same_volume(&it.src, &it.dst)) {
+        if let Err(msg) = check_target_fs_file_size(&it.src, &it.dst, &|| prog.cancelled()) {
+            return Pasted::Failed(msg);
+        }
+    }
+    if prog.cancelled() {
+        return Pasted::Stopped;
+    }
     // "Replace": park the old item next to the destination first and delete it only
     // once the new one is in place, so a failure or crash can't leave neither.
     let mut backup: Option<PathBuf> = None;
@@ -244,6 +316,34 @@ pub(crate) fn paste_one(it: &PasteItem, cut: bool, prog: &OpProgress) -> Pasted 
             Some(e) => Pasted::Failed(format!("Moved “{name}”, but could not remove the original: {e}")),
         },
         Err(e) if is_cancelled(&e) => Pasted::Stopped,
+        Err(e) if is_file_too_large_io(&e) => {
+            Pasted::Failed(format!("“{name}” is too large for the destination file system."))
+        }
         Err(e) => Pasted::from_io(format!("Could not paste “{name}”: {e}"), &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_oversized_file_catches_direct_and_nested_files() {
+        let root = std::env::temp_dir().join(format!("filefly-oversize-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub = root.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+
+        let small = sub.join("small.bin");
+        let big = sub.join("big.bin");
+        fs::write(&small, vec![0u8; 32]).unwrap();
+        fs::write(&big, vec![0u8; 128]).unwrap();
+
+        assert_eq!(find_oversized_file(&small, 64, &|| false), None);
+        assert_eq!(find_oversized_file(&big, 64, &|| false), Some((big.clone(), 128)));
+        assert_eq!(find_oversized_file(&root, 64, &|| false), Some((big.clone(), 128)));
+        assert_eq!(find_oversized_file(&root, 256, &|| false), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
