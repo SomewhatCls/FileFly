@@ -4,6 +4,7 @@ mod central;
 mod chrome;
 mod dialogs;
 mod file_table;
+mod format_dialog;
 mod licenses;
 mod ops_dialog;
 mod props;
@@ -20,8 +21,9 @@ pub mod picker;
 
 pub(crate) use chrome::*;
 pub(crate) use file_table::*;
+pub(crate) use format_dialog::*;
 pub(crate) use licenses::*;
-pub(crate) use ops_dialog::{OPS_POPUP_DELAY, ops_viewport_id};
+pub(crate) use ops_dialog::{OPS_POPUP_DELAY, ops_viewport_id, progress_bar};
 pub(crate) use props::*;
 pub(crate) use settings::*;
 pub(crate) use sidebar::*;

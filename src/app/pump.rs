@@ -163,6 +163,9 @@ impl Explorer {
                     set_special_drives(d.iter().map(|x| x.mount_point.clone()));
                     self.core.drives = d;
                     self.core.drives_ready = true;
+                    if self.format_builder.is_some() {
+                        self.ctx.request_repaint_of(format_viewport_id());
+                    }
                     if self.apply_quick_availability() {
                         self.resolve_quick_kinds();
                     }
@@ -280,6 +283,8 @@ impl Explorer {
                     }
                 }
                 AppMsg::PropsMeta { id, meta } => self.props_meta_arrived(id, meta),
+                AppMsg::FormatProbed { id, result } => self.format_probe_arrived(id, result),
+                AppMsg::FormatUpdate { id, update } => self.format_update_arrived(id, update),
                 AppMsg::UpdateChecked { announce, result } => self.update_checked(announce, result),
                 #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
                 AppMsg::UpdatePrepared => self.update_prepared(),

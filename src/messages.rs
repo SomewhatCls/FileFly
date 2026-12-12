@@ -14,6 +14,10 @@ pub(crate) enum AppMsg {
     Stats(u64, FolderStats),
     /// The Properties window looked at its item on disk again (`id` is `Props::id`).
     PropsMeta { id: u64, meta: PropsMeta },
+    /// Pre-flight volume probe finished for the Format dialog (`id` is `FormatDialog::id`).
+    FormatProbed { id: u64, result: Result<VolumeProbe, String> },
+    /// Progress or completion event from a running removable-drive format.
+    FormatUpdate { id: u64, update: FormatUpdate },
     /// A failed job could be retried as administrator; `msg` is the error text it reports.
     AdminOffer { msg: String, retry: AdminRetry },
     Trash {
@@ -145,6 +149,8 @@ pub(crate) enum Action {
     NewFolder,
     NewFile,
     Properties(PathBuf, Option<egui::Pos2>),
+    /// Right-click "Format…" on a removable drive in the sidebar.
+    FormatDrive(PathBuf, Option<egui::Pos2>),
     OpenContaining(PathBuf),
     PeaOpen(PathBuf),
     PeaAdd(PathBuf),

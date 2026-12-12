@@ -513,6 +513,7 @@ impl Explorer {
                 }
             }
             Action::Properties(p, anchor) => self.open_properties(p, anchor),
+            Action::FormatDrive(p, anchor) => self.open_format_dialog(p, anchor),
             Action::OpenContaining(p) => {
                 if let Some(parent) = p
                     .parent()

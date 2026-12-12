@@ -687,6 +687,24 @@ impl Explorer {
                                         } else if resp.middle_clicked() {
                                             actions.push(Action::NewTabAt(d.mount_point.clone()));
                                         }
+                                        if d.kind == DriveKind::Removable {
+                                            let mp = d.mount_point.clone();
+                                            scroll_context_menu(&resp, |ui| {
+                                                if menu_item(ui, &m, &pal, Some("external"), "Open", None, true) {
+                                                    actions.push(Action::Navigate(mp.clone()));
+                                                }
+                                                if menu_item(ui, &m, &pal, Some("new_tab"), "Open in new tab", None, true) {
+                                                    actions.push(Action::NewTabAt(mp.clone()));
+                                                }
+                                                if menu_item(ui, &m, &pal, Some("external"), "Open in new window", None, true) {
+                                                    actions.push(Action::NewWindow(Some(mp.clone()), None));
+                                                }
+                                                ui.separator();
+                                                if menu_item(ui, &m, &pal, None, "Format…", None, true) {
+                                                    actions.push(Action::FormatDrive(mp.clone(), context_menu_pos(ui)));
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                                 if !any_drive && !collapsed {

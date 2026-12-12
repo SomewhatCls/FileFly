@@ -378,6 +378,9 @@ impl Explorer {
         if self.ops_builder.is_some() {
             repaint_window(ctx, ops_viewport_id(), Duration::ZERO);
         }
+        if self.format_builder.is_some() {
+            repaint_window(ctx, format_viewport_id(), Duration::ZERO);
+        }
     }
 
     /// Repaints every window but `serial`.
@@ -422,6 +425,9 @@ impl Explorer {
             if let Some(builder) = self.ops_builder.take() {
                 self.ops_builder = Some(builder.with_decorations(!self.core.settings.custom_frame));
             }
+            if let Some(builder) = self.format_builder.take() {
+                self.format_builder = Some(builder.with_decorations(!self.core.settings.custom_frame));
+            }
             self.apply_render_settings();
         }
 
@@ -443,6 +449,7 @@ impl Explorer {
             });
         }
         self.declare_ops_window(ctx, shared);
+        self.declare_format_window(ctx, shared);
         // This frame ran because a worker, a message or a setting woke the host: any window may be affected.
         self.repaint_all_windows(ctx);
     }
@@ -469,8 +476,8 @@ impl Explorer {
         if close {
             self.close_window(serial);
         }
-        if !self.pending.is_empty() || self.ops_window_needs_sync() {
-            self.wake_host(); // tab moves, merges, and ops window open/close run in the host frame
+        if !self.pending.is_empty() || self.ops_window_needs_sync() || self.format_window_needs_sync() {
+            self.wake_host(); // tab moves, merges, and deferred tool windows open/close run in the host frame
         }
     }
 

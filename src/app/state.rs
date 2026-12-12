@@ -46,6 +46,9 @@ pub(crate) struct Core {
     pub(crate) conflict: Option<PendingPaste>,
     pub(crate) restore_conflict: Option<PendingRestore>,
     pub(crate) props_gen: Arc<AtomicU64>,
+    pub(crate) format_gen: Arc<AtomicU64>,
+    /// Active removable-drive Format tool window state (hosted as a deferred viewport in `host_frame`).
+    pub(crate) format: Option<FormatDialog>,
     pub(crate) settings_dirty: bool,
     /// FileFly is registered as the default folder handler (cached; read when Settings opens).
     pub(crate) default_on: bool,
@@ -199,6 +202,8 @@ pub(crate) struct Explorer {
     pub(crate) refresh_pending: bool,
     /// Cached `ViewportBuilder` while the deferred `file-ops` tool window is declared in `host_frame`.
     pub(crate) ops_builder: Option<egui::ViewportBuilder>,
+    /// Cached `ViewportBuilder` while the deferred `format-drive` tool window is declared in `host_frame`.
+    pub(crate) format_builder: Option<egui::ViewportBuilder>,
 }
 
 /// A request that involves a window other than the one it was made in (see `Explorer::pending`).
@@ -410,6 +415,8 @@ impl Explorer {
             conflict: None,
             restore_conflict: None,
             props_gen: Arc::new(AtomicU64::new(0)),
+            format_gen: Arc::new(AtomicU64::new(0)),
+            format: None,
             settings_dirty: false,
             default_on: default_app::is_default(),
             default_error: None,
@@ -454,6 +461,7 @@ impl Explorer {
             gl: None,
             refresh_pending: false,
             ops_builder: None,
+            format_builder: None,
         };
         // Independent of the tabs, so it also applies when FileFly is started on a given folder.
         app.win.sidebar_width = app.core.settings.session.sidebar_width;
