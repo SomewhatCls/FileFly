@@ -643,6 +643,16 @@ impl Explorer {
                     }
                 });
             }
+            Action::RunOptical(mount) => {
+                let id = self.win.tabs[ti].id;
+                let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
+                std::thread::spawn(move || {
+                    if let Err(msg) = run_optical(&mount) {
+                        let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
+                        ui.wake();
+                    }
+                });
+            }
             Action::EjectOptical(mount) => {
                 let id = self.win.tabs[ti].id;
                 let (tx, ui, ctl) = (
@@ -657,6 +667,50 @@ impl Explorer {
                         let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
                     }
                     ui.wake();
+                });
+            }
+            Action::CloseTrayOptical(mount) => {
+                let id = self.win.tabs[ti].id;
+                let (tx, ui, ctl) = (
+                    self.core.msg_tx.clone(),
+                    self.core.waker.clone(),
+                    self.core.drive_ctl.clone(),
+                );
+                std::thread::spawn(move || {
+                    let res = close_tray_optical(&mount);
+                    ctl.poke();
+                    if let Err(msg) = res {
+                        let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
+                    }
+                    ui.wake();
+                });
+            }
+            #[cfg(windows)]
+            Action::MountDiscImage(path) => {
+                let id = self.win.tabs[ti].id;
+                let (tx, ui, ctl) = (
+                    self.core.msg_tx.clone(),
+                    self.core.waker.clone(),
+                    self.core.drive_ctl.clone(),
+                );
+                std::thread::spawn(move || {
+                    let res = mount_disc_image(&path);
+                    ctl.poke();
+                    if let Err(msg) = res {
+                        let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
+                    }
+                    ui.wake();
+                });
+            }
+            #[cfg(windows)]
+            Action::BurnDiscImage(path) => {
+                let id = self.win.tabs[ti].id;
+                let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
+                std::thread::spawn(move || {
+                    if let Err(msg) = burn_disc_image(&path) {
+                        let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
+                        ui.wake();
+                    }
                 });
             }
         }

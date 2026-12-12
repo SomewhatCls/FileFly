@@ -705,14 +705,36 @@ impl Explorer {
                                             if menu_item_tip(ui, &m, &pal, Some("new_tab"), "Open in new tab", None, can_open, no_disc) {
                                                 actions.push(Action::NewTabAt(d.mount_point.clone()));
                                             }
+                                            if menu_item_tip(ui, &m, &pal, Some("external"), "Open in new window", None, can_open, no_disc) {
+                                                actions.push(Action::NewWindow(Some(d.mount_point.clone()), None));
+                                            }
                                             if d.kind == DriveKind::Optical {
                                                 ui.separator();
-                                                if menu_item_tip(ui, &m, &pal, None, "Play", None, d.has_media, no_disc) {
-                                                    actions.push(Action::PlayOptical(d.mount_point.clone()));
+                                                match d.optical_action {
+                                                    Some(OpticalAction::Play) => {
+                                                        if menu_item(ui, &m, &pal, None, "Play", None, true) {
+                                                            actions.push(Action::PlayOptical(d.mount_point.clone()));
+                                                        }
+                                                    }
+                                                    Some(OpticalAction::Run) => {
+                                                        if menu_item(ui, &m, &pal, Some("app"), "Run", None, true) {
+                                                            actions.push(Action::RunOptical(d.mount_point.clone()));
+                                                        }
+                                                    }
+                                                    None => {}
                                                 }
                                                 if menu_item(ui, &m, &pal, Some("up"), "Eject", None, true) {
                                                     actions.push(Action::EjectOptical(d.mount_point.clone()));
                                                 }
+                                                if !d.has_media
+                                                    && menu_item(ui, &m, &pal, Some("chevron_down"), "Close tray", None, true)
+                                                {
+                                                    actions.push(Action::CloseTrayOptical(d.mount_point.clone()));
+                                                }
+                                            }
+                                            ui.separator();
+                                            if menu_item_tip(ui, &m, &pal, Some("info"), "Properties", None, can_open, no_disc) {
+                                                actions.push(Action::Properties(d.mount_point.clone(), context_menu_pos(ui)));
                                             }
                                         });
                                     }

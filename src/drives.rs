@@ -25,6 +25,15 @@ pub enum DriveKind {
     Network,
 }
 
+/// Primary media action available for an inserted optical disc.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpticalAction {
+    /// Audio CD, DVD-Video, or Blu-ray (`VIDEO_TS.IFO`, `BDMV/index.bdmv`, `.cda`).
+    Play,
+    /// Software / installer disc with a valid `autorun.inf` (`open=` or `shellexecute=`).
+    Run,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct DriveInfo {
     pub mount_point: PathBuf,
@@ -34,6 +43,8 @@ pub struct DriveInfo {
     pub kind: DriveKind,
     /// False for an optical drive whose tray is currently empty (no disc inserted).
     pub has_media: bool,
+    /// Primary launch action for an optical disc (`Play` for media discs, `Run` for `autorun.inf` discs).
+    pub optical_action: Option<OpticalAction>,
     /// Windows: the drive letter root (`Z:\`) behind a `mount_point` that is a UNC path (a drive mapped to a
     /// WSL share), so entries pinned under the letter still match this drive.
     pub letter_root: Option<PathBuf>,
@@ -86,6 +97,8 @@ pub fn spawn_watcher(
         let mut last: Option<Vec<DriveInfo>> = None;
         loop {
             let (mut list, pending) = imp::poll(&mut state, c.network.load(Ordering::Relaxed));
+            #[cfg(debug_assertions)]
+            mock_optical::inject(&mut list);
             list.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
             if last.as_ref() != Some(&list) {
                 last = Some(list.clone());
@@ -151,6 +164,10 @@ pub fn path_available(path: &Path, drives: &[DriveInfo], include_network: bool) 
 /// Ejects the optical drive at `mount_point` (e.g. `D:\` on Windows, `/media/...` on Linux).
 /// Blocking: call from a background thread.
 pub fn eject_optical(mount_point: &Path) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if let Some(res) = mock_optical::try_eject(mount_point) {
+        return res;
+    }
     imp::eject_optical(mount_point)
 }
 
@@ -158,7 +175,45 @@ pub fn eject_optical(mount_point: &Path) -> Result<(), String> {
 /// AutoPlay `"play"` handler (Audio CD, DVD-Video, Blu-ray, etc.).
 /// Blocking: call from a background thread.
 pub fn play_optical(mount_point: &Path) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if let Some(res) = mock_optical::try_launch(mount_point) {
+        return res;
+    }
     imp::play_optical(mount_point)
+}
+
+/// Runs the `autorun.inf` program on an optical disc (e.g. a software/game installer).
+/// Blocking: call from a background thread.
+pub fn run_optical(mount_point: &Path) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if let Some(res) = mock_optical::try_launch(mount_point) {
+        return res;
+    }
+    imp::run_optical(mount_point)
+}
+
+/// Closes a motorized optical drive tray (`IOCTL_STORAGE_LOAD_MEDIA` on Windows, `eject -t` on Linux).
+/// Blocking: call from a background thread.
+pub fn close_tray_optical(mount_point: &Path) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if let Some(res) = mock_optical::try_close_tray(mount_point) {
+        return res;
+    }
+    imp::close_tray_optical(mount_point)
+}
+
+/// Mounts a disc image (`.iso` / `.img`) as a virtual optical drive.
+/// Blocking: call from a background thread.
+#[cfg(windows)]
+pub fn mount_disc_image(path: &Path) -> Result<(), String> {
+    imp::mount_disc_image(path)
+}
+
+/// Opens the Windows Disc Image Burner (`isoburn.exe`) for a `.iso` / `.img` file.
+/// Blocking: call from a background thread.
+#[cfg(windows)]
+pub fn burn_disc_image(path: &Path) -> Result<(), String> {
+    imp::burn_disc_image(path)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -219,6 +274,22 @@ mod imp {
             directory: *const u16,
             show_cmd: i32,
         ) -> isize;
+        fn SHGetFileInfoW(
+            psz_path: *const u16,
+            dw_file_attributes: u32,
+            psfi: *mut c_void,
+            cb_file_info: u32,
+            u_flags: u32,
+        ) -> usize;
+    }
+
+    #[repr(C)]
+    struct ShFileInfoW {
+        hicon: isize,
+        iicon: i32,
+        dw_attributes: u32,
+        sz_display_name: [u16; 260],
+        sz_type_name: [u16; 80],
     }
 
     #[link(name = "advapi32")]
@@ -346,6 +417,35 @@ mod imp {
         }
     }
 
+    /// Queries Windows Shell's display name for a drive root (e.g. `"DVD RW Drive (D:)"` ->
+    /// `"DVD RW Drive"`), so empty optical drives show their actual hardware type like Explorer.
+    fn shell_drive_name(letter: char) -> Option<String> {
+        const SHGFI_DISPLAYNAME: u32 = 0x0000_0200;
+        let root = wide(&format!("{letter}:\\"));
+        let mut info = ShFileInfoW {
+            hicon: 0,
+            iicon: 0,
+            dw_attributes: 0,
+            sz_display_name: [0; 260],
+            sz_type_name: [0; 80],
+        };
+        let ok = unsafe {
+            SHGetFileInfoW(
+                root.as_ptr(),
+                0,
+                &mut info as *mut ShFileInfoW as *mut c_void,
+                size_of::<ShFileInfoW>() as u32,
+                SHGFI_DISPLAYNAME,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let raw = from_wide(&info.sz_display_name);
+        let cleaned = super::strip_drive_letter_suffix(&raw, letter);
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+
     /// True when the optical drive at `letter` currently has any disc in the tray (including
     /// blank/unformatted media that has no mounted filesystem yet).
     fn has_optical_media(letter: char) -> bool {
@@ -436,35 +536,6 @@ mod imp {
         }
     }
 
-    /// Finds a playable entry point on an optical disc when the shell `"play"` verb has no handler.
-    fn find_playable_target(root: &Path) -> Option<PathBuf> {
-        let dvd = root.join("VIDEO_TS").join("VIDEO_TS.IFO");
-        if dvd.is_file() {
-            return Some(dvd);
-        }
-        let bd = root.join("BDMV").join("index.bdmv");
-        if bd.is_file() {
-            return Some(bd);
-        }
-        // Audio CD: tracks appear as `.cda` files in the root directory.
-        if let Ok(rd) = std::fs::read_dir(root) {
-            let mut tracks: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cda"))
-                })
-                .collect();
-            tracks.sort();
-            if let Some(first) = tracks.into_iter().next() {
-                return Some(first);
-            }
-        }
-        None
-    }
-
     pub fn play_optical(mount_point: &Path) -> Result<(), String> {
         let letter = path_drive_letter(mount_point)
             .ok_or_else(|| "Invalid optical drive path.".to_owned())?;
@@ -488,11 +559,103 @@ mod imp {
         if rc > 32 {
             return Ok(());
         }
-        if let Some(target) = find_playable_target(Path::new(&root_str)) {
+        if let Some(target) = super::find_playable_target(Path::new(&root_str)) {
             return open::that(&target)
                 .map_err(|e| format!("Could not play disc in {letter}: ({e})"));
         }
         Err(format!("No media player is registered to play the disc in {letter}:."))
+    }
+
+    pub fn run_optical(mount_point: &Path) -> Result<(), String> {
+        let letter = path_drive_letter(mount_point)
+            .ok_or_else(|| "Invalid optical drive path.".to_owned())?;
+        let root_str = format!("{letter}:\\");
+        let root = Path::new(&root_str);
+        let (target, args) = super::find_autorun_target(root)
+            .ok_or_else(|| format!("No runnable program was found in {letter}:\\autorun.inf."))?;
+        let verb = wide("open");
+        let file = wide(&target.to_string_lossy());
+        let params = args.as_deref().map(wide);
+        let dir = wide(&root_str);
+        const SW_SHOWNORMAL: i32 = 1;
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                dir.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("Could not run {} (Windows shell error {rc}).", target.display()))
+        }
+    }
+
+    pub fn close_tray_optical(mount_point: &Path) -> Result<(), String> {
+        let letter = path_drive_letter(mount_point)
+            .ok_or_else(|| "Invalid optical drive path.".to_owned())?;
+        let device = wide(&format!("\\\\.\\{letter}:"));
+        unsafe {
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const IOCTL_STORAGE_LOAD_MEDIA: u32 = 0x002D_480C;
+            let h = CreateFileW(device.as_ptr(), GENERIC_READ, 3, std::ptr::null_mut(), 3, 0, 0);
+            if h == -1 || h == 0 {
+                return Err(format!(
+                    "Could not open drive {letter}: ({})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut returned = 0u32;
+            let ok = DeviceIoControl(
+                h,
+                IOCTL_STORAGE_LOAD_MEDIA,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            let err = if ok == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            CloseHandle(h);
+            match err {
+                None => Ok(()),
+                Some(e) => Err(format!("Could not close tray on drive {letter}: ({e})")),
+            }
+        }
+    }
+
+    pub fn mount_disc_image(path: &Path) -> Result<(), String> {
+        let verb = wide("mount");
+        let file = wide(&path.to_string_lossy());
+        const SW_SHOWNORMAL: i32 = 1;
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("Could not mount disc image (Windows shell error {rc})."))
+        }
+    }
+
+    pub fn burn_disc_image(path: &Path) -> Result<(), String> {
+        std::process::Command::new("isoburn.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not start Windows Disc Image Burner: {e}"))
     }
 
     // ---- background probes of network volumes ------------------------------------------------
@@ -508,6 +671,10 @@ mod imp {
         bus: Option<bool>,
         /// Optical drives: true when a disc is present in the tray (even if blank/unformatted).
         media: bool,
+        /// Optical drives: primary launch action (`Play` for media discs, `Run` for `autorun.inf` discs).
+        optical_action: Option<OpticalAction>,
+        /// Optical drives: hardware display name from Windows Shell (e.g. `"DVD RW Drive"`).
+        hw_name: Option<String>,
     }
 
     /// A slow query (network share, WSL) that runs on its own thread, is repeated now and then, and never
@@ -575,11 +742,21 @@ mod imp {
             label: None,
             bus: None,
             media: true,
+            optical_action: None,
+            hw_name: None,
         }
     }
 
     fn probe_space(root: &str) -> ProbeResult {
-        ProbeResult { text: String::new(), space: space(root), label: None, bus: None, media: true }
+        ProbeResult {
+            text: String::new(),
+            space: space(root),
+            label: None,
+            bus: None,
+            media: true,
+            optical_action: None,
+            hw_name: None,
+        }
     }
 
     /// The slow per-volume queries of a local drive. Any of them can stall for seconds while Windows is still
@@ -596,12 +773,24 @@ mod imp {
         } else {
             true
         };
+        let optical_action = if ty == DRIVE_CDROM && (sp.is_some() || lbl.is_some()) {
+            super::detect_optical_action(Path::new(&root))
+        } else {
+            None
+        };
+        let hw_name = if ty == DRIVE_CDROM && lbl.as_deref().map_or(true, str::is_empty) {
+            shell_drive_name(letter)
+        } else {
+            None
+        };
         ProbeResult {
             text: String::new(),
             space: sp,
             label: lbl,
             bus: if ty == DRIVE_FIXED { is_external_bus(letter) } else { None },
             media,
+            optical_action,
+            hw_name,
         }
     }
 
@@ -690,7 +879,7 @@ mod imp {
             .filter(|n| !n.is_empty() && !n.starts_with("docker-desktop"))
             .map(|n| format!("{}\t{n}", u8::from(running.iter().any(|r| r.eq_ignore_ascii_case(n)))))
             .collect();
-        ProbeResult { text: lines.join("\n"), space: None, label: None, bus: None, media: true }
+        ProbeResult { text: lines.join("\n"), space: None, label: None, bus: None, media: true, optical_action: None, hw_name: None }
     }
 
     // ---- WSL paths ----------------------------------------------------------------------------
@@ -782,10 +971,10 @@ mod imp {
                     pending = true; // first answer is on its way: don't flash an "unavailable" entry
                     continue;
                 }
-                let res = data.unwrap_or(ProbeResult { text: String::new(), space: None, label: None, bus: None, media: true });
+                let res = data.unwrap_or(ProbeResult { text: String::new(), space: None, label: None, bus: None, media: true, optical_action: None, hw_name: None });
                 let (total, available) = if probe.stale() { (0, 0) } else { res.space.unwrap_or((0, 0)) };
                 let (mount_point, name, letter_root) = describe_remote(&res.text, &root);
-                out.push(DriveInfo { mount_point, name, total, available, kind: DriveKind::Network, has_media: true, letter_root });
+                out.push(DriveInfo { mount_point, name, total, available, kind: DriveKind::Network, has_media: true, optical_action: None, letter_root });
                 continue;
             }
 
@@ -845,7 +1034,7 @@ mod imp {
             }
             let name = match res.label.filter(|l| !l.is_empty()) {
                 Some(l) => l,
-                None if kind == DriveKind::Optical => "Optical Drive".to_owned(),
+                None if kind == DriveKind::Optical => res.hw_name.unwrap_or_else(|| "Optical Drive".to_owned()),
                 None if kind == DriveKind::Removable => "Removable Disk".to_owned(),
                 None => "Local Disk".to_owned(),
             };
@@ -856,6 +1045,7 @@ mod imp {
                 available,
                 kind,
                 has_media,
+                optical_action: if kind == DriveKind::Optical { res.optical_action } else { None },
                 letter_root: None,
             });
         }
@@ -902,6 +1092,7 @@ mod imp {
                     available,
                     kind: DriveKind::Network,
                     has_media: true,
+                    optical_action: None,
                     letter_root: None,
                 });
             }
@@ -1036,6 +1227,11 @@ mod imp {
                     continue;
                 }
             }
+            let optical_action = if kind == DriveKind::Optical {
+                super::detect_optical_action(&mount)
+            } else {
+                None
+            };
             out.push(DriveInfo {
                 name: dev,
                 mount_point: mount,
@@ -1043,6 +1239,7 @@ mod imp {
                 available: d.available_space(),
                 kind,
                 has_media: true,
+                optical_action,
                 letter_root: None,
             });
         }
@@ -1121,13 +1318,394 @@ mod imp {
     }
 
     pub fn play_optical(mount_point: &Path) -> Result<(), String> {
-        let target = [
-            mount_point.join("VIDEO_TS").join("VIDEO_TS.IFO"),
-            mount_point.join("BDMV").join("index.bdmv"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| mount_point.to_path_buf());
+        let target = super::find_playable_target(mount_point)
+            .unwrap_or_else(|| mount_point.to_path_buf());
         open::that(&target).map_err(|e| format!("Could not play disc: {e}"))
+    }
+
+    pub fn run_optical(mount_point: &Path) -> Result<(), String> {
+        let (target, _) = super::find_autorun_target(mount_point)
+            .ok_or_else(|| "No runnable program was found on this disc.".to_owned())?;
+        open::that(&target).map_err(|e| format!("Could not run {}: {e}", target.display()))
+    }
+
+    pub fn close_tray_optical(mount_point: &Path) -> Result<(), String> {
+        let status = std::process::Command::new("eject")
+            .arg("-t")
+            .arg(mount_point)
+            .status()
+            .map_err(|e| format!("Could not run `eject -t`: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Could not close tray on {} (exit status {status}).", mount_point.display()))
+        }
+    }
+}
+
+/// Finds a playable audio/video entry point on an optical disc (DVD-Video, Blu-ray, or Audio CD).
+/// Returns `None` for pure data discs, installer ISOs, blank discs, or empty trays.
+fn find_playable_target(root: &Path) -> Option<PathBuf> {
+    let dvd = root.join("VIDEO_TS").join("VIDEO_TS.IFO");
+    if dvd.is_file() {
+        return Some(dvd);
+    }
+    let bd = root.join("BDMV").join("index.bdmv");
+    if bd.is_file() {
+        return Some(bd);
+    }
+    // Audio CD: tracks appear as `.cda` files in the root directory.
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut tracks: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cda"))
+            })
+            .collect();
+        tracks.sort();
+        if let Some(first) = tracks.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// Determines whether an optical disc should offer `Play` (media disc), `Run` (`autorun.inf`),
+/// or neither (plain data disc).
+fn detect_optical_action(root: &Path) -> Option<OpticalAction> {
+    if find_playable_target(root).is_some() {
+        Some(OpticalAction::Play)
+    } else if find_autorun_target(root).is_some() {
+        Some(OpticalAction::Run)
+    } else {
+        None
+    }
+}
+
+/// Reads an `autorun.inf` file (UTF-8 / ASCII or UTF-16LE with BOM) and returns the resolved
+/// target file inside `root` plus optional arguments from `open=` or `shellexecute=`.
+fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>)> {
+    let bytes = std::fs::read(root.join("autorun.inf"))
+        .or_else(|_| std::fs::read(root.join("AUTORUN.INF")))
+        .ok()?;
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let mut section = String::new();
+    let mut amd64_cmd: Option<String> = None;
+    let mut default_cmd: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = sec.trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        if val.is_empty() || !matches!(key.as_str(), "open" | "shellexecute") {
+            continue;
+        }
+        if section == "autorun.amd64" && cfg!(target_arch = "x86_64") && amd64_cmd.is_none() {
+            amd64_cmd = Some(val.to_owned());
+        } else if section == "autorun" && default_cmd.is_none() {
+            default_cmd = Some(val.to_owned());
+        }
+    }
+
+    let cmd = amd64_cmd.or(default_cmd)?;
+    let (exe_rel, args) = split_autorun_command(&cmd)?;
+    // Only allow relative paths that stay inside the disc root.
+    let rel = Path::new(&exe_rel);
+    if rel.is_absolute()
+        || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let full = root.join(rel);
+    full.is_file().then_some((full, args))
+}
+
+/// Splits `"setup.exe" /quiet` or `setup.exe /quiet` into `(exe, Some("/quiet"))`.
+fn split_autorun_command(cmd: &str) -> Option<(String, Option<String>)> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    let (exe, rest) = if let Some(after_quote) = cmd.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        (&after_quote[..end], &after_quote[end + 1..])
+    } else {
+        match cmd.find(char::is_whitespace) {
+            Some(i) => (&cmd[..i], &cmd[i..]),
+            None => (cmd, ""),
+        }
+    };
+    let exe = exe.trim().trim_start_matches(['\\', '/']);
+    if exe.is_empty() {
+        return None;
+    }
+    let rest = rest.trim();
+    let args = (!rest.is_empty()).then(|| rest.to_owned());
+    Some((exe.to_owned(), args))
+}
+
+/// Strips a trailing `" (D:)"` drive-letter suffix from a Windows Shell display name.
+#[cfg(any(windows, test))]
+fn strip_drive_letter_suffix(raw: &str, letter: char) -> String {
+    let trimmed = raw.trim();
+    let suffix_upper = format!(" ({}:)", letter.to_ascii_uppercase());
+    let suffix_lower = format!(" ({}:)", letter.to_ascii_lowercase());
+    trimmed
+        .strip_suffix(&suffix_upper)
+        .or_else(|| trimmed.strip_suffix(&suffix_lower))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_owned()
+}
+
+/// Debug-only optical drive simulator activated via `FILEFLY_MOCK_OPTICAL=empty|disc|blank|dvd`.
+/// Lets you test optical drive UI, context menu, Play, Eject, and Close tray without hardware.
+#[cfg(debug_assertions)]
+mod mock_optical {
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Empty,
+        Disc,
+        Installer,
+        Data,
+        Blank,
+    }
+
+    pub(super) fn parse_mode(val: &str) -> Option<Mode> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "empty" => Some(Mode::Empty),
+            "1" | "disc" | "dvd" | "cd" | "media" => Some(Mode::Disc),
+            "installer" | "run" | "autorun" => Some(Mode::Installer),
+            "data" | "iso" => Some(Mode::Data),
+            "blank" => Some(Mode::Blank),
+            _ => None,
+        }
+    }
+
+    fn mount_path() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from("O:\\")
+        } else {
+            PathBuf::from("/media/FileFlyMockOptical")
+        }
+    }
+
+    fn state() -> Option<&'static Mutex<Mode>> {
+        static STATE: OnceLock<Option<Mutex<Mode>>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                let raw = std::env::var("FILEFLY_MOCK_OPTICAL").ok()?;
+                Some(Mutex::new(parse_mode(&raw)?))
+            })
+            .as_ref()
+    }
+
+    fn is_mock_path(path: &Path) -> bool {
+        let m = mount_path();
+        if cfg!(windows) {
+            path.to_string_lossy().eq_ignore_ascii_case(&m.to_string_lossy())
+        } else {
+            path == m
+        }
+    }
+
+    pub(super) fn inject(drives: &mut Vec<DriveInfo>) {
+        let Some(lock) = state() else { return };
+        let Ok(mode) = lock.lock() else { return };
+        let mount = mount_path();
+        if drives.iter().any(|d| is_mock_path(&d.mount_point)) {
+            return;
+        }
+        let info = match *mode {
+            Mode::Empty => DriveInfo {
+                mount_point: mount,
+                name: "DVD RW Drive".to_owned(),
+                total: 0,
+                available: 0,
+                kind: DriveKind::Optical,
+                has_media: false,
+                optical_action: None,
+                letter_root: None,
+            },
+            Mode::Disc => DriveInfo {
+                mount_point: mount,
+                name: "SAMPLE_DVD".to_owned(),
+                total: 4_700_000_000,
+                available: 0,
+                kind: DriveKind::Optical,
+                has_media: true,
+                optical_action: Some(OpticalAction::Play),
+                letter_root: None,
+            },
+            Mode::Installer => DriveInfo {
+                mount_point: mount,
+                name: "APP_INSTALLER".to_owned(),
+                total: 650_000_000,
+                available: 0,
+                kind: DriveKind::Optical,
+                has_media: true,
+                optical_action: Some(OpticalAction::Run),
+                letter_root: None,
+            },
+            Mode::Data => DriveInfo {
+                mount_point: mount,
+                name: "BACKUP_DATA".to_owned(),
+                total: 4_700_000_000,
+                available: 1_200_000_000,
+                kind: DriveKind::Optical,
+                has_media: true,
+                optical_action: None,
+                letter_root: None,
+            },
+            Mode::Blank => DriveInfo {
+                mount_point: mount,
+                name: "DVD RW Drive".to_owned(),
+                total: 0,
+                available: 0,
+                kind: DriveKind::Optical,
+                has_media: true,
+                optical_action: None,
+                letter_root: None,
+            },
+        };
+        drives.push(info);
+    }
+
+    pub(super) fn try_eject(path: &Path) -> Option<Result<(), String>> {
+        let lock = state()?;
+        if !is_mock_path(path) {
+            return None;
+        }
+        if let Ok(mut mode) = lock.lock() {
+            *mode = Mode::Empty;
+        }
+        Some(Ok(()))
+    }
+
+    pub(super) fn try_close_tray(path: &Path) -> Option<Result<(), String>> {
+        let lock = state()?;
+        if !is_mock_path(path) {
+            return None;
+        }
+        if let Ok(mut mode) = lock.lock() {
+            *mode = Mode::Disc;
+        }
+        Some(Ok(()))
+    }
+
+    pub(super) fn try_launch(path: &Path) -> Option<Result<(), String>> {
+        let lock = state()?;
+        if !is_mock_path(path) {
+            return None;
+        }
+        let mode = lock.lock().ok().map(|m| *m).unwrap_or(Mode::Empty);
+        Some(match mode {
+            Mode::Empty => Err("No disc is inserted in O:.".to_owned()),
+            Mode::Blank => Err("Mock optical drive contains a blank disc.".to_owned()),
+            Mode::Data => Err("Mock optical drive contains a data disc.".to_owned()),
+            Mode::Disc => Err("Mock optical drive: Play triggered for SAMPLE_DVD (O:).".to_owned()),
+            Mode::Installer => Err("Mock optical drive: Run triggered for APP_INSTALLER (O:).".to_owned()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_drive_letter_suffix_removes_shell_suffix() {
+        assert_eq!(strip_drive_letter_suffix("DVD RW Drive (D:)", 'D'), "DVD RW Drive");
+        assert_eq!(strip_drive_letter_suffix("BD-RE Drive (e:)", 'E'), "BD-RE Drive");
+        assert_eq!(strip_drive_letter_suffix("Optical Drive", 'F'), "Optical Drive");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn parse_mock_optical_mode_handles_known_and_unknown_values() {
+        assert_eq!(mock_optical::parse_mode("empty"), Some(mock_optical::Mode::Empty));
+        assert_eq!(mock_optical::parse_mode("disc"), Some(mock_optical::Mode::Disc));
+        assert_eq!(mock_optical::parse_mode("DVD"), Some(mock_optical::Mode::Disc));
+        assert_eq!(mock_optical::parse_mode("installer"), Some(mock_optical::Mode::Installer));
+        assert_eq!(mock_optical::parse_mode("data"), Some(mock_optical::Mode::Data));
+        assert_eq!(mock_optical::parse_mode("blank"), Some(mock_optical::Mode::Blank));
+        assert_eq!(mock_optical::parse_mode("off"), None);
+    }
+
+    #[test]
+    fn detect_optical_action_distinguishes_play_run_and_data_discs() {
+        let base = std::env::temp_dir().join(format!("filefly-optical-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Plain data disc: readable, neither Play nor Run.
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("readme.txt"), b"hello").unwrap();
+        assert_eq!(detect_optical_action(&data), None);
+
+        // Installer disc with autorun.inf: Run.
+        let inst = base.join("installer");
+        std::fs::create_dir_all(&inst).unwrap();
+        let setup = inst.join("setup.exe");
+        std::fs::write(&setup, b"mz").unwrap();
+        std::fs::write(inst.join("autorun.inf"), b"[autorun]\r\nopen=setup.exe /quiet\r\n").unwrap();
+        assert_eq!(detect_optical_action(&inst), Some(OpticalAction::Run));
+        assert_eq!(find_autorun_target(&inst), Some((setup, Some("/quiet".to_owned()))));
+
+        // autorun.inf pointing outside the disc is rejected.
+        let bad = base.join("bad_autorun");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("autorun.inf"), b"[autorun]\r\nopen=..\\evil.exe\r\n").unwrap();
+        assert_eq!(detect_optical_action(&bad), None);
+
+        // DVD-Video disc: Play via VIDEO_TS.IFO.
+        let dvd = base.join("dvd");
+        std::fs::create_dir_all(dvd.join("VIDEO_TS")).unwrap();
+        let ifo = dvd.join("VIDEO_TS").join("VIDEO_TS.IFO");
+        std::fs::write(&ifo, b"dvd").unwrap();
+        assert_eq!(detect_optical_action(&dvd), Some(OpticalAction::Play));
+        assert_eq!(find_playable_target(&dvd), Some(ifo));
+
+        // Blu-ray disc: Play via BDMV/index.bdmv.
+        let bd = base.join("bd");
+        std::fs::create_dir_all(bd.join("BDMV")).unwrap();
+        let idx = bd.join("BDMV").join("index.bdmv");
+        std::fs::write(&idx, b"bd").unwrap();
+        assert_eq!(detect_optical_action(&bd), Some(OpticalAction::Play));
+        assert_eq!(find_playable_target(&bd), Some(idx));
+
+        // Audio CD: Play via first .cda track.
+        let cd = base.join("cd");
+        std::fs::create_dir_all(&cd).unwrap();
+        let t2 = cd.join("Track02.cda");
+        let t1 = cd.join("Track01.cda");
+        std::fs::write(&t2, b"2").unwrap();
+        std::fs::write(&t1, b"1").unwrap();
+        assert_eq!(detect_optical_action(&cd), Some(OpticalAction::Play));
+        assert_eq!(find_playable_target(&cd), Some(t1));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

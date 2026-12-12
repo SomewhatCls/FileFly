@@ -493,7 +493,7 @@ mod win_bin {
         fn SHGetFileInfoW(
             path: *const u16,
             file_attributes: u32,
-            info: *mut ShFileInfoW,
+            info: *mut c_void,
             cb_file_info: u32,
             flags: u32,
         ) -> usize;
@@ -587,7 +587,7 @@ mod win_bin {
             let ok = SHGetFileInfoW(
                 wide.as_ptr(),
                 FILE_ATTRIBUTE_NORMAL,
-                &mut sfi,
+                &mut sfi as *mut ShFileInfoW as *mut c_void,
                 size_of::<ShFileInfoW>() as u32,
                 SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
             );

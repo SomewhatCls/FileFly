@@ -572,6 +572,21 @@ pub(crate) fn table_ui(
                     if menu_item(ui, m, pal, Some("app"), "Open with…", None, true) {
                         actions.push(Action::OpenWith(p.clone()));
                     }
+                    #[cfg(windows)]
+                    if !e.is_dir
+                        && archive_of(p).is_none()
+                        && e.path
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .is_some_and(|x| x.eq_ignore_ascii_case("iso") || x.eq_ignore_ascii_case("img"))
+                    {
+                        if menu_item(ui, m, pal, Some("drive"), "Mount", None, true) {
+                            actions.push(Action::MountDiscImage(p.clone()));
+                        }
+                        if menu_item(ui, m, pal, Some("drive"), "Burn disc image", None, true) {
+                            actions.push(Action::BurnDiscImage(p.clone()));
+                        }
+                    }
                     // Elevated variants: programs run as administrator, folders open in a new elevated window.
                     let runnable = !e.is_dir
                         && e.path

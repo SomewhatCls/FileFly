@@ -172,8 +172,18 @@ pub(crate) enum Action {
     OpenShortcutLocation(PathBuf),
     /// Play the medium in an optical drive using the system's media player / AutoPlay handler.
     PlayOptical(PathBuf),
+    /// Run the `autorun.inf` program on an optical disc (installer / software disc).
+    RunOptical(PathBuf),
     /// Eject the tray / medium of an optical drive.
     EjectOptical(PathBuf),
+    /// Close a motorized optical drive tray.
+    CloseTrayOptical(PathBuf),
+    /// Mount a `.iso` / `.img` disc image as a virtual optical drive.
+    #[cfg(windows)]
+    MountDiscImage(PathBuf),
+    /// Open Windows Disc Image Burner (`isoburn.exe`) for a `.iso` / `.img` file.
+    #[cfg(windows)]
+    BurnDiscImage(PathBuf),
 }
 
 /// Why a folder could not be opened.

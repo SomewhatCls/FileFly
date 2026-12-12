@@ -31,10 +31,13 @@ pub(crate) use sysinfo::System;
 pub(crate) use num_format::{Locale, ToFormattedString};
 
 pub(crate) use crate::drives::{
-    DriveInfo, DriveKind,
+    DriveInfo, DriveKind, OpticalAction,
     DriveWatchCtl,
-    clean_path, eject_optical, is_network_path, load_drives, path_available, play_optical, spawn_watcher,
+    clean_path, close_tray_optical, eject_optical, is_network_path, load_drives, path_available,
+    play_optical, run_optical, spawn_watcher,
 };
+#[cfg(windows)]
+pub(crate) use crate::drives::{burn_disc_image, mount_disc_image};
 pub(crate) use crate::peers::{Peers, WinInfo, cursor_screen_pos, now_ms};
 pub(crate) use crate::waker::Waker;
 // Sibling crate modules that are referenced by path (`trashbin::Item`, `defaultapp::is_default()`, ...).
