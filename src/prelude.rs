@@ -34,10 +34,10 @@ pub(crate) use crate::drives::{
     DriveInfo, DriveKind, OpticalAction,
     DriveWatchCtl,
     clean_path, close_tray_optical, eject_optical, is_network_path, load_drives, path_available,
-    play_optical, run_optical, spawn_watcher,
+    path_under_mount, play_optical, run_optical, spawn_watcher,
 };
 #[cfg(windows)]
-pub(crate) use crate::drives::{burn_disc_image, mount_disc_image};
+pub(crate) use crate::drives::{burn_disc_image, mount_disc_image, open_drive_properties};
 pub(crate) use crate::peers::{Peers, WinInfo, cursor_screen_pos, now_ms};
 pub(crate) use crate::waker::Waker;
 // Sibling crate modules that are referenced by path (`trashbin::Item`, `defaultapp::is_default()`, ...).

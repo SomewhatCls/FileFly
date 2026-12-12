@@ -26,12 +26,13 @@ pub enum DriveKind {
 }
 
 /// Primary media action available for an inserted optical disc.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum OpticalAction {
     /// Audio CD, DVD-Video, or Blu-ray (`VIDEO_TS.IFO`, `BDMV/index.bdmv`, `.cda`).
     Play,
-    /// Software / installer disc with a valid `autorun.inf` (`open=` or `shellexecute=`).
-    Run,
+    /// Software / installer disc with a valid `autorun.inf` (`open=` or `shellexecute=`),
+    /// optionally carrying its custom `action=` label (e.g. `"Install Foo"`).
+    Run(Option<String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -216,6 +217,29 @@ pub fn burn_disc_image(path: &Path) -> Result<(), String> {
     imp::burn_disc_image(path)
 }
 
+/// Opens the native Windows Drive Properties sheet (`SHObjectProperties`) for `mount_point`.
+/// Must be called on the UI thread (STA COM + message pump); returns immediately.
+#[cfg(windows)]
+pub fn open_drive_properties(hwnd: isize, mount_point: &Path) -> Result<(), String> {
+    imp::open_drive_properties(hwnd, mount_point)
+}
+
+/// True if `path` equals `mount` or lies underneath it (case-insensitive on Windows).
+pub fn path_under_mount(path: &Path, mount: &Path) -> bool {
+    let p = path.to_string_lossy();
+    let m = mount.to_string_lossy();
+    let m = m.trim_end_matches(['\\', '/']);
+    if m.is_empty() {
+        return false;
+    }
+    let starts = if cfg!(windows) {
+        p.get(..m.len()).is_some_and(|head| head.eq_ignore_ascii_case(m))
+    } else {
+        p.starts_with(m)
+    };
+    starts && (p.len() == m.len() || matches!(p.as_bytes().get(m.len()), Some(b'\\' | b'/')))
+}
+
 // ------------------------------------------------------------------------------------------------
 #[cfg(windows)]
 mod imp {
@@ -281,6 +305,12 @@ mod imp {
             cb_file_info: u32,
             u_flags: u32,
         ) -> usize;
+        fn SHObjectProperties(
+            hwnd: isize,
+            shop_object_type: u32,
+            psz_object_name: *const u16,
+            psz_property_page: *const u16,
+        ) -> i32;
     }
 
     #[repr(C)]
@@ -571,7 +601,7 @@ mod imp {
             .ok_or_else(|| "Invalid optical drive path.".to_owned())?;
         let root_str = format!("{letter}:\\");
         let root = Path::new(&root_str);
-        let (target, args) = super::find_autorun_target(root)
+        let (target, args, _) = super::find_autorun_target(root)
             .ok_or_else(|| format!("No runnable program was found in {letter}:\\autorun.inf."))?;
         let verb = wide("open");
         let file = wide(&target.to_string_lossy());
@@ -656,6 +686,17 @@ mod imp {
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Could not start Windows Disc Image Burner: {e}"))
+    }
+
+    pub fn open_drive_properties(hwnd: isize, mount_point: &Path) -> Result<(), String> {
+        const SHOP_FILEPATH: u32 = 0x0000_0002;
+        let path = wide(&mount_point.to_string_lossy());
+        let ok = unsafe { SHObjectProperties(hwnd, SHOP_FILEPATH, path.as_ptr(), std::ptr::null()) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(format!("Could not open properties for {}.", mount_point.display()))
+        }
     }
 
     // ---- background probes of network volumes ------------------------------------------------
@@ -1324,7 +1365,7 @@ mod imp {
     }
 
     pub fn run_optical(mount_point: &Path) -> Result<(), String> {
-        let (target, _) = super::find_autorun_target(mount_point)
+        let (target, _, _) = super::find_autorun_target(mount_point)
             .ok_or_else(|| "No runnable program was found on this disc.".to_owned())?;
         open::that(&target).map_err(|e| format!("Could not run {}: {e}", target.display()))
     }
@@ -1378,16 +1419,17 @@ fn find_playable_target(root: &Path) -> Option<PathBuf> {
 fn detect_optical_action(root: &Path) -> Option<OpticalAction> {
     if find_playable_target(root).is_some() {
         Some(OpticalAction::Play)
-    } else if find_autorun_target(root).is_some() {
-        Some(OpticalAction::Run)
+    } else if let Some((_, _, label)) = find_autorun_target(root) {
+        Some(OpticalAction::Run(label))
     } else {
         None
     }
 }
 
 /// Reads an `autorun.inf` file (UTF-8 / ASCII or UTF-16LE with BOM) and returns the resolved
-/// target file inside `root` plus optional arguments from `open=` or `shellexecute=`.
-fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>)> {
+/// target file inside `root`, optional arguments from `open=` or `shellexecute=`, and an
+/// optional custom `action=` label (e.g. `"Install Foo"`).
+fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>, Option<String>)> {
     let bytes = std::fs::read(root.join("autorun.inf"))
         .or_else(|_| std::fs::read(root.join("AUTORUN.INF")))
         .ok()?;
@@ -1404,6 +1446,8 @@ fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut section = String::new();
     let mut amd64_cmd: Option<String> = None;
     let mut default_cmd: Option<String> = None;
+    let mut amd64_action: Option<String> = None;
+    let mut default_action: Option<String> = None;
     for raw_line in text.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -1416,17 +1460,37 @@ fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>)> {
         let Some((key, val)) = line.split_once('=') else { continue };
         let key = key.trim().to_ascii_lowercase();
         let val = val.trim();
-        if val.is_empty() || !matches!(key.as_str(), "open" | "shellexecute") {
+        if val.is_empty() {
             continue;
         }
-        if section == "autorun.amd64" && cfg!(target_arch = "x86_64") && amd64_cmd.is_none() {
-            amd64_cmd = Some(val.to_owned());
-        } else if section == "autorun" && default_cmd.is_none() {
-            default_cmd = Some(val.to_owned());
+        let is_amd64 = section == "autorun.amd64" && cfg!(target_arch = "x86_64");
+        let is_default = section == "autorun";
+        match key.as_str() {
+            "open" | "shellexecute" => {
+                if is_amd64 && amd64_cmd.is_none() {
+                    amd64_cmd = Some(val.to_owned());
+                } else if is_default && default_cmd.is_none() {
+                    default_cmd = Some(val.to_owned());
+                }
+            }
+            "action" => {
+                // Keep custom menu labels concise so a malformed autorun.inf can't blow up the menu.
+                let label: String = val.chars().take(64).collect();
+                let label = label.trim().to_owned();
+                if !label.is_empty() {
+                    if is_amd64 && amd64_action.is_none() {
+                        amd64_action = Some(label);
+                    } else if is_default && default_action.is_none() {
+                        default_action = Some(label);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
     let cmd = amd64_cmd.or(default_cmd)?;
+    let action_label = amd64_action.or(default_action);
     let (exe_rel, args) = split_autorun_command(&cmd)?;
     // Only allow relative paths that stay inside the disc root.
     let rel = Path::new(&exe_rel);
@@ -1436,7 +1500,7 @@ fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>)> {
         return None;
     }
     let full = root.join(rel);
-    full.is_file().then_some((full, args))
+    full.is_file().then_some((full, args, action_label))
 }
 
 /// Splits `"setup.exe" /quiet` or `setup.exe /quiet` into `(exe, Some("/quiet"))`.
@@ -1566,7 +1630,7 @@ mod mock_optical {
                 available: 0,
                 kind: DriveKind::Optical,
                 has_media: true,
-                optical_action: Some(OpticalAction::Run),
+                optical_action: Some(OpticalAction::Run(Some("Install".to_owned()))),
                 letter_root: None,
             },
             Mode::Data => DriveInfo {
@@ -1665,14 +1729,24 @@ mod tests {
         std::fs::write(data.join("readme.txt"), b"hello").unwrap();
         assert_eq!(detect_optical_action(&data), None);
 
-        // Installer disc with autorun.inf: Run.
+        // Installer disc with autorun.inf (including custom action= label): Run.
         let inst = base.join("installer");
         std::fs::create_dir_all(&inst).unwrap();
         let setup = inst.join("setup.exe");
         std::fs::write(&setup, b"mz").unwrap();
-        std::fs::write(inst.join("autorun.inf"), b"[autorun]\r\nopen=setup.exe /quiet\r\n").unwrap();
-        assert_eq!(detect_optical_action(&inst), Some(OpticalAction::Run));
-        assert_eq!(find_autorun_target(&inst), Some((setup, Some("/quiet".to_owned()))));
+        std::fs::write(
+            inst.join("autorun.inf"),
+            b"[autorun]\r\nopen=setup.exe /quiet\r\naction=Install MyApp\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_optical_action(&inst),
+            Some(OpticalAction::Run(Some("Install MyApp".to_owned())))
+        );
+        assert_eq!(
+            find_autorun_target(&inst),
+            Some((setup, Some("/quiet".to_owned()), Some("Install MyApp".to_owned())))
+        );
 
         // autorun.inf pointing outside the disc is rejected.
         let bad = base.join("bad_autorun");
@@ -1707,5 +1781,13 @@ mod tests {
         assert_eq!(find_playable_target(&cd), Some(t1));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_under_mount_matches_root_and_subfolders_only() {
+        assert!(path_under_mount(Path::new(r"D:\"), Path::new(r"D:\")));
+        assert!(path_under_mount(Path::new(r"d:\VIDEO_TS\VTS_01.VOB"), Path::new(r"D:\")));
+        assert!(!path_under_mount(Path::new(r"E:\VIDEO_TS"), Path::new(r"D:\")));
+        assert!(!path_under_mount(Path::new(r"D:\"), Path::new("")));
     }
 }

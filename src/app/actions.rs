@@ -685,6 +685,18 @@ impl Explorer {
                     ui.wake();
                 });
             }
+            Action::EmptyOpticalNotice(mount) => {
+                let label = mount.display().to_string();
+                let label = label.trim_end_matches(['\\', '/']);
+                self.win.tabs[ti].notice = Some(Notice::info(format!("No disc is inserted in {label}.")));
+            }
+            #[cfg(windows)]
+            Action::DriveProperties(mount) => {
+                let hwnd = self.win.native.as_ref().map(NativeWindow::id).unwrap_or(0);
+                if let Err(msg) = open_drive_properties(hwnd, &mount) {
+                    self.win.tabs[ti].error(msg);
+                }
+            }
             #[cfg(windows)]
             Action::MountDiscImage(path) => {
                 let id = self.win.tabs[ti].id;

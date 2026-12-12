@@ -323,12 +323,56 @@ impl Explorer {
     /// windows show too, so they reload their panes as well.
     fn route_msg(&mut self, msg: AppMsg) {
         let everywhere = matches!(msg, AppMsg::Job(..) | AppMsg::Made { .. });
+        let ejected_optical: Vec<PathBuf> = if let AppMsg::Drives(new_drives) = &msg {
+            self.core
+                .drives
+                .iter()
+                .filter(|old| old.kind == DriveKind::Optical && old.has_media)
+                .filter(|old| {
+                    !new_drives.iter().any(|cur| {
+                        cur.kind == DriveKind::Optical
+                            && cur.has_media
+                            && same_path(&cur.mount_point, &old.mount_point)
+                    })
+                })
+                .map(|old| old.mount_point.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let owner = msg.tab().and_then(|t| self.tab_owner(t));
         let i = owner.or_else(|| self.window_index(self.focus)).unwrap_or(0);
         self.with_window(i, |ex| ex.handle_msg(msg));
         if everywhere {
             for j in (0..self.windows.len()).filter(|&j| j != i) {
                 self.with_window(j, |ex| ex.refresh_visible_tabs());
+            }
+        }
+        if !ejected_optical.is_empty() {
+            for j in 0..self.windows.len() {
+                self.with_window(j, |ex| ex.recover_ejected_optical_tabs(&ejected_optical));
+            }
+        }
+    }
+
+    /// Moves any tab browsing an optical drive whose disc was just ejected back to the home folder
+    /// and shows a clear notice instead of leaving it on a dead path.
+    fn recover_ejected_optical_tabs(&mut self, ejected: &[PathBuf]) {
+        let fallback = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }));
+        for ti in 0..self.win.tabs.len() {
+            if self.win.tabs[ti].page.is_some() {
+                continue;
+            }
+            let hit = ejected
+                .iter()
+                .find(|m| path_under_mount(&self.win.tabs[ti].dir, m))
+                .cloned();
+            if let Some(mount) = hit {
+                let label = mount.display().to_string();
+                let label = label.trim_end_matches(['\\', '/']);
+                self.set_dir(ti, fallback.clone());
+                self.win.tabs[ti].notice = Some(Notice::info(format!("The disc in {label} was ejected.")));
             }
         }
     }

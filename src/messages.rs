@@ -178,6 +178,11 @@ pub(crate) enum Action {
     EjectOptical(PathBuf),
     /// Close a motorized optical drive tray.
     CloseTrayOptical(PathBuf),
+    /// User clicked an empty optical drive in the sidebar: show a brief info notice.
+    EmptyOpticalNotice(PathBuf),
+    /// Open the native Windows Drive Properties dialog (`SHObjectProperties`) for a drive.
+    #[cfg(windows)]
+    DriveProperties(PathBuf),
     /// Mount a `.iso` / `.img` disc image as a virtual optical drive.
     #[cfg(windows)]
     MountDiscImage(PathBuf),
