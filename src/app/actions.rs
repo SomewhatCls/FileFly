@@ -73,6 +73,7 @@ impl Explorer {
                 self.new_tab(Place::from_path(home));
             }
             Action::CloseTab(i) => {
+                self.cancel_tab_archive_open(i);
                 if self.win.tabs.len() <= 1 {
                     // The last tab closes its window; only when that is the last window it also ends the
                     // session (the next start opens the default folder instead of this tab).

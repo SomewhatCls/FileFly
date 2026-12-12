@@ -36,12 +36,15 @@ pub(crate) enum AppMsg {
     /// (empty: nothing to report).
     OpenFailed { tab: u64, msg: String, retry: Option<AdminRetry> },
     /// A zip file was unpacked for browsing (see `fsops::mount_archive`); `target` is the path
-    /// (through the zip) the tab should now open.
+    /// (through the zip) the tab should now open. `Err(None)` means cancelled by the user or by
+    /// navigating away.
     ArchiveReady {
+        op: u64,
         tab: u64,
+        seq: u64,
         zip: PathBuf,
         target: PathBuf,
-        result: Result<(), String>,
+        result: Result<(), Option<String>>,
     },
     /// Compress / Extract finished: the new items, what went wrong, whether the first new item
     /// should go straight into rename mode (a new zip file does, like in Explorer), and whether it

@@ -215,7 +215,15 @@ impl Explorer {
         if self.windows.len() == 1 {
             self.quit();
         }
-        self.windows.remove(i);
+        let removed = self.windows.remove(i);
+        for tab in removed.tabs {
+            if let Some(op_id) = tab.archive_open_op {
+                if let Some(op) = self.core.ops.iter_mut().find(|o| o.id == op_id) {
+                    op.cancelling = true;
+                    op.progress.cancel.store(true, AO::Relaxed);
+                }
+            }
+        }
         icons_drop_window(serial);
         self.sync_window_ids();
         if self.focus == serial {

@@ -89,6 +89,7 @@ impl Explorer {
                 return;
             }
         };
+        self.cancel_tab_archive_open(ti);
         let tab = &mut self.win.tabs[ti];
         tab.nav_seq += 1;
         tab.loading = true;
@@ -174,6 +175,7 @@ impl Explorer {
     }
 
     pub(crate) fn show_page(&mut self, ti: usize, page: Page) {
+        self.cancel_tab_archive_open(ti);
         let tab = &mut self.win.tabs[ti];
         tab.nav_seq += 1; // a folder lookup still in flight must not replace the page when it arrives
         tab.loading = false;
@@ -204,6 +206,7 @@ impl Explorer {
     }
 
     pub(crate) fn set_dir(&mut self, ti: usize, path: PathBuf) {
+        self.cancel_tab_archive_open(ti);
         let path = clean_path(&path);
         let tab = &mut self.win.tabs[ti];
         tab.address = display_path(&path).display().to_string();

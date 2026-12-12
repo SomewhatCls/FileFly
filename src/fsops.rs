@@ -40,7 +40,7 @@ use std::{
         Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AO},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1225,10 +1225,151 @@ fn tool(program: impl AsRef<OsStr>) -> Command {
 
 /// Runs a tool to completion. `ErrorKind::NotFound` means the program is not installed (the caller
 /// then tries the next candidate); any other error carries the tool's own message.
-fn run_tool(mut cmd: Command, ok_codes: &[i32], prog: Option<&OpProgress>) -> io::Result<()> {
+/// Reads the total uncompressed byte size from a ZIP archive's Central Directory (ZIP32 & ZIP64).
+/// Reads only the directory trailer at the end of the file, so even multi-GB archives take < 1 ms.
+fn zip_uncompressed_total(zip: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const ZIP64_LOC_SIG: u32 = 0x0706_4b50;
+    const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+    const CD_HEADER_SIG: u32 = 0x0201_4b50;
+    const MAX_CD_BYTES: u64 = 64 * 1024 * 1024;
+
+    let mut f = fs::File::open(zip).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < 22 {
+        return None;
+    }
+
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    f.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail).ok()?;
+
+    let u16_le = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let u32_le = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let u64_le = |b: &[u8], o: usize| {
+        u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+    };
+
+    // Scan backwards for EOCD whose comment length lands right at EOF.
+    let mut eocd_rel = None;
+    for i in (0..=tail_len - 22).rev() {
+        if u32_le(&tail, i) == EOCD_SIG {
+            let comment_len = u16_le(&tail, i + 20) as usize;
+            if i + 22 + comment_len == tail_len {
+                eocd_rel = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd_rel = eocd_rel?;
+    let eocd_abs = tail_start + eocd_rel as u64;
+    let mut cd_size = u32_le(&tail, eocd_rel + 12) as u64;
+    let mut cd_offset = u32_le(&tail, eocd_rel + 16) as u64;
+
+    // ZIP64 End of Central Directory Locator sits 20 bytes before EOCD.
+    if (cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd_abs >= 20 {
+        f.seek(SeekFrom::Start(eocd_abs - 20)).ok()?;
+        let mut loc = [0u8; 20];
+        f.read_exact(&mut loc).ok()?;
+        if u32_le(&loc, 0) == ZIP64_LOC_SIG {
+            let z64_off = u64_le(&loc, 8);
+            if z64_off + 56 <= file_len {
+                f.seek(SeekFrom::Start(z64_off)).ok()?;
+                let mut z64 = [0u8; 56];
+                f.read_exact(&mut z64).ok()?;
+                if u32_le(&z64, 0) == ZIP64_EOCD_SIG {
+                    cd_size = u64_le(&z64, 40);
+                    cd_offset = u64_le(&z64, 48);
+                }
+            }
+        }
+    }
+
+    if cd_size == 0 || cd_size > MAX_CD_BYTES || cd_offset.checked_add(cd_size)? > file_len {
+        return None;
+    }
+
+    f.seek(SeekFrom::Start(cd_offset)).ok()?;
+    let mut cd = vec![0u8; cd_size as usize];
+    f.read_exact(&mut cd).ok()?;
+
+    let mut pos = 0usize;
+    let mut total = 0u64;
+    while pos + 46 <= cd.len() {
+        if u32_le(&cd, pos) != CD_HEADER_SIG {
+            break;
+        }
+        let mut uncomp = u32_le(&cd, pos + 24) as u64;
+        let name_len = u16_le(&cd, pos + 28) as usize;
+        let extra_len = u16_le(&cd, pos + 30) as usize;
+        let comment_len = u16_le(&cd, pos + 32) as usize;
+        let extra_start = pos + 46 + name_len;
+        let next = extra_start.checked_add(extra_len)?.checked_add(comment_len)?;
+        if next > cd.len() {
+            break;
+        }
+        if uncomp == 0xFFFF_FFFF {
+            let mut ep = extra_start;
+            let extra_end = extra_start + extra_len;
+            while ep + 4 <= extra_end {
+                let hid = u16_le(&cd, ep);
+                let hsz = u16_le(&cd, ep + 2) as usize;
+                let data = ep + 4;
+                if data + hsz > extra_end {
+                    break;
+                }
+                if hid == 0x0001 && hsz >= 8 {
+                    uncomp = u64_le(&cd, data);
+                    break;
+                }
+                ep = data + hsz;
+            }
+        }
+        total = total.saturating_add(uncomp);
+        pos = next;
+    }
+    (total > 0).then_some(total)
+}
+
+/// Sums the bytes written so far under `dir`, stopping early if `budget` elapses so polling never
+/// slows down extraction on archives with tens of thousands of tiny files.
+fn extracted_bytes_so_far(dir: &Path, budget: Duration) -> Option<u64> {
+    let start = Instant::now();
+    let mut sum = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0u32;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen.is_multiple_of(128) && start.elapsed() >= budget {
+                return None;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(md) = entry.metadata() {
+                    sum = sum.saturating_add(md.len());
+                }
+            }
+        }
+    }
+    Some(sum)
+}
+
+fn run_tool(
+    mut cmd: Command,
+    ok_codes: &[i32],
+    prog: Option<&OpProgress>,
+    watch_dir: Option<(&Path, u64, u64)>,
+) -> io::Result<()> {
     let out = match prog {
         None => cmd.output()?,
-        Some(p) => output_cancellable(&mut cmd, p)?,
+        Some(p) => output_cancellable(&mut cmd, p, watch_dir)?,
     };
     if out.status.success() || out.status.code().is_some_and(|c| ok_codes.contains(&c)) {
         return Ok(());
@@ -1245,7 +1386,13 @@ fn run_tool(mut cmd: Command, ok_codes: &[i32], prog: Option<&OpProgress>) -> io
 
 /// `Command::output` that stops early: when the operation is cancelled the tool is killed and the
 /// error that follows is the "cancelled" one (see `is_cancelled`).
-fn output_cancellable(cmd: &mut Command, prog: &OpProgress) -> io::Result<std::process::Output> {
+/// When `watch_dir` is `Some((dir, base_done, expected_bytes))`, periodically updates
+/// `prog.done_bytes` with the bytes written under `dir` so the ops dialog shows live percentage progress.
+fn output_cancellable(
+    cmd: &mut Command,
+    prog: &OpProgress,
+    watch_dir: Option<(&Path, u64, u64)>,
+) -> io::Result<std::process::Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     // A tool may print a line per file: its pipes are emptied while we wait, or it would block.
@@ -1259,6 +1406,8 @@ fn output_cancellable(cmd: &mut Command, prog: &OpProgress) -> io::Result<std::p
         })
     }
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let mut last_poll = Instant::now();
+    let mut poll_too_slow = false;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -1268,14 +1417,33 @@ fn output_cancellable(cmd: &mut Command, prog: &OpProgress) -> io::Result<std::p
             let _ = child.wait();
             return Err(cancelled_error());
         }
+        if !poll_too_slow {
+            if let Some((dir, base_done, expected)) = watch_dir {
+                if last_poll.elapsed() >= Duration::from_millis(150) {
+                    last_poll = Instant::now();
+                    match extracted_bytes_so_far(dir, Duration::from_millis(25)) {
+                        Some(written) => {
+                            let capped = written.min(expected);
+                            prog.done_bytes
+                                .store(base_done.saturating_add(capped), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        None => poll_too_slow = true,
+                    }
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     };
     Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
-fn run_first_available(tools: Vec<(Command, &'static [i32])>, prog: Option<&OpProgress>) -> io::Result<()> {
+fn run_first_available(
+    tools: Vec<(Command, &'static [i32])>,
+    prog: Option<&OpProgress>,
+    watch_dir: Option<(&Path, u64, u64)>,
+) -> io::Result<()> {
     for (cmd, ok) in tools {
-        match run_tool(cmd, ok, prog) {
+        match run_tool(cmd, ok, prog, watch_dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             done => return done,
         }
@@ -1435,7 +1603,7 @@ pub fn compress_items(items: &[PathBuf], dest: &Path, prog: Option<&OpProgress>)
     }
     let tmp = zip_temp(dest);
     journal_add("part", &tmp, dest);
-    let result = run_first_available(compress_tools(parent, items, &names, &tmp), prog).and_then(|_| {
+    let result = run_first_available(compress_tools(parent, items, &names, &tmp), prog, None).and_then(|_| {
         if tmp.is_file() {
             rename_retry(&tmp, dest)
         } else {
@@ -1461,7 +1629,24 @@ pub fn extract_zip(zip: &Path, dest: &Path, prog: Option<&OpProgress>) -> io::Re
         journal_settle(&tmp);
         return Err(e);
     }
-    let result = run_first_available(extract_tools(zip, &tmp), prog).and_then(|_| rename_retry(&tmp, dest));
+    let watch = prog.and_then(|p| {
+        if archive_kind(zip) != ArchiveKind::Zip {
+            return None;
+        }
+        let expected = zip_uncompressed_total(zip)?;
+        let base_done = p.done_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        if p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            p.total_bytes.store(expected, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some((tmp.as_path(), base_done, expected))
+    });
+    let result = run_first_available(extract_tools(zip, &tmp), prog, watch).and_then(|_| {
+        if let (Some(p), Some((_, base_done, expected))) = (prog, watch) {
+            p.done_bytes
+                .store(base_done.saturating_add(expected), std::sync::atomic::Ordering::Relaxed);
+        }
+        rename_retry(&tmp, dest)
+    });
     if result.is_err() {
         remove_temp(&tmp);
     }
@@ -1481,10 +1666,25 @@ pub fn extract_zip_staged(zip: &Path, target: &Path, prog: Option<&OpProgress>) 
         journal_settle(&tmp);
         return Err(e);
     }
-    if let Err(e) = run_first_available(extract_tools(zip, &tmp), prog) {
+    let watch = prog.and_then(|p| {
+        if archive_kind(zip) != ArchiveKind::Zip {
+            return None;
+        }
+        let expected = zip_uncompressed_total(zip)?;
+        let base_done = p.done_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        if p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            p.total_bytes.store(expected, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some((tmp.as_path(), base_done, expected))
+    });
+    if let Err(e) = run_first_available(extract_tools(zip, &tmp), prog, watch) {
         remove_temp(&tmp);
         journal_settle(&tmp);
         return Err(e);
+    }
+    if let (Some(p), Some((_, base_done, expected))) = (prog, watch) {
+        p.done_bytes
+            .store(base_done.saturating_add(expected), std::sync::atomic::Ordering::Relaxed);
     }
     Ok(tmp)
 }
@@ -1776,8 +1976,9 @@ pub fn is_archive_path(path: &Path) -> bool {
 }
 
 /// Unpacks `zip` (or reuses the unpacking from earlier) and returns the folder it was unpacked to.
-/// Blocking: call it from a worker thread.
-pub fn mount_archive(zip: &Path) -> io::Result<PathBuf> {
+/// Blocking: call it from a worker thread. Passes `prog` through so unpacking can report percentage
+/// progress and be cancelled cleanly.
+pub fn mount_archive(zip: &Path, prog: Option<&OpProgress>) -> io::Result<PathBuf> {
     if let Some(root) = fresh_mount_root(zip) {
         return Ok(root);
     }
@@ -1790,8 +1991,8 @@ pub fn mount_archive(zip: &Path) -> io::Result<PathBuf> {
     let base = dunce::canonicalize(&base)?;
     let stem = archive_stem(zip);
     let root = base.join(stem);
-    if let Err(e) = extract_zip(zip, &root, None) {
-        let _ = fs::remove_dir_all(&base);
+    if let Err(e) = extract_zip(zip, &root, prog) {
+        let _ = remove_existing(&base);
         return Err(e);
     }
     mounts().push(Mount { zip: zip.to_path_buf(), root: root.clone(), len: md.len(), modified: md.modified().ok() });
@@ -1983,5 +2184,40 @@ mod tests {
         assert!(!is_our_temp(Path::new(".report.pdf.kept-1234-0"), "part", 1234));
         assert!(!is_our_temp(Path::new("report.pdf.part-1234-0"), "part", 1234));
         assert!(!is_our_temp(Path::new(".report.pdf.part-1234-abc"), "part", 1234));
+    }
+
+    #[test]
+    fn zip_uncompressed_total_reads_central_directory_sum() {
+        let base = test_dir("zip-cd");
+        let zip_path = base.join("sample.zip");
+        // Build a minimal valid ZIP Central Directory + EOCD for two entries (1000 + 2500 bytes).
+        let mut buf: Vec<u8> = Vec::new();
+        let cd_offset = buf.len() as u32;
+        for (name, size) in [(b"a.txt".as_slice(), 1000u32), (b"dir/b.bin".as_slice(), 2500u32)] {
+            buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // CD signature
+            buf.extend_from_slice(&[0u8; 20]); // versions/flags/method/time/crc/comp_size
+            buf.extend_from_slice(&size.to_le_bytes()); // uncompressed size at +24
+            buf.extend_from_slice(&(name.len() as u16).to_le_bytes()); // name_len at +28
+            buf.extend_from_slice(&0u16.to_le_bytes()); // extra_len at +30
+            buf.extend_from_slice(&0u16.to_le_bytes()); // comment_len at +32
+            buf.extend_from_slice(&[0u8; 12]); // disk/attrs/local_header_off
+            buf.extend_from_slice(name);
+        }
+        let cd_size = buf.len() as u32 - cd_offset;
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // EOCD signature
+        buf.extend_from_slice(&[0u8; 8]); // disks + entry counts
+        buf.extend_from_slice(&cd_size.to_le_bytes()); // cd_size at +12
+        buf.extend_from_slice(&cd_offset.to_le_bytes()); // cd_offset at +16
+        buf.extend_from_slice(&0u16.to_le_bytes()); // comment_len at +20
+        fs::write(&zip_path, &buf).unwrap();
+
+        assert_eq!(zip_uncompressed_total(&zip_path), Some(3500));
+
+        // Truncated/corrupt file returns None safely.
+        let bad_path = base.join("bad.zip");
+        fs::write(&bad_path, b"not a zip").unwrap();
+        assert_eq!(zip_uncompressed_total(&bad_path), None);
+
+        let _ = remove_existing(&base);
     }
 }

@@ -112,6 +112,9 @@ pub(crate) struct Tab {
     /// Counts navigation requests whose target is still being looked at in the background; an answer
     /// for an older number is dropped.
     pub(crate) nav_seq: u64,
+    /// Active `file-ops` id when this tab is unpacking an archive to browse it (cancelled if the tab
+    /// navigates elsewhere or closes).
+    pub(crate) archive_open_op: Option<u64>,
     pub(crate) sort_col: SortColumn,
     pub(crate) sort_asc: bool,
     pub(crate) address: String,
@@ -176,6 +179,7 @@ impl Tab {
             loading: false,
             load_gen: 0,
             nav_seq: 0,
+            archive_open_op: None,
             sort_col: SortColumn::Name,
             sort_asc: true,
             editing_addr: false,

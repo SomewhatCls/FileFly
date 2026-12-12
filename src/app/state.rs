@@ -38,8 +38,6 @@ pub(crate) struct Core {
     /// What `can_paste` last found, with the clipboard's change counter at that time.
     #[cfg(windows)]
     pub(crate) clip_probe: std::cell::Cell<Option<(u32, bool)>>,
-    pub(crate) jobs_running: usize,
-    pub(crate) job_label: String,
     /// Background file operations with a progress dialog (see `ui_ops`).
     pub(crate) ops: Vec<ActiveOp>,
     pub(crate) next_op: u64,
@@ -403,8 +401,6 @@ impl Explorer {
             index_dir,
             #[cfg(windows)]
             clip_probe: std::cell::Cell::new(None),
-            jobs_running: 0,
-            job_label: String::new(),
             ops: Vec::new(),
             next_op: 0,
             conflict: None,
