@@ -61,6 +61,7 @@ pub(crate) fn tab_body(
     if tab.view_dirty {
         rebuild_view(tab);
     }
+    let has_scanner = has_scanner && !is_optical_path(&tab.dir);
     table_pane(ui, rect, m, tab_id, |ui, hit| {
         table_ui(
             ui, m, pal, tab, cols, cut, can_paste, has_peazip, hit, TableMode::Explorer, actions, has_scanner, locked,

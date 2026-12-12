@@ -33,8 +33,8 @@ pub(crate) use num_format::{Locale, ToFormattedString};
 pub(crate) use crate::drives::{
     DriveInfo, DriveKind, OpticalAction,
     DriveWatchCtl,
-    clean_path, close_tray_optical, eject_optical, is_network_path, load_drives, path_available,
-    path_under_mount, play_optical, run_optical, spawn_watcher,
+    clean_path, close_tray_optical, eject_optical, is_network_path, is_optical_path, load_drives,
+    path_available, path_under_mount, play_optical, run_optical, spawn_watcher,
 };
 #[cfg(windows)]
 pub(crate) use crate::drives::{burn_disc_image, mount_disc_image, open_drive_properties};

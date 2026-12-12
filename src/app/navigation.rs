@@ -307,8 +307,9 @@ impl Explorer {
                 }
                 continue;
             }
-            // Measuring folders over a network share would mean reading the whole share.
-            if tab.page.is_some() || is_network_path(&tab.dir) {
+            // Measuring folders over a network share or optical disc causes heavy seek thrashing,
+            // stale sizes across disc swaps, and eject contention.
+            if tab.page.is_some() || is_network_path(&tab.dir) || is_optical_path(&tab.dir) {
                 continue;
             }
             for e in tab.entries.iter_mut().filter(|e| e.is_dir && !e.is_link) {
