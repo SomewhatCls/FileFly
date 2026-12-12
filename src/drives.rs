@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub enum DriveKind {
     System,
     Removable,
+    Optical,
     Network,
 }
 
@@ -31,6 +32,8 @@ pub struct DriveInfo {
     pub total: u64,
     pub available: u64,
     pub kind: DriveKind,
+    /// False for an optical drive whose tray is currently empty (no disc inserted).
+    pub has_media: bool,
     /// Windows: the drive letter root (`Z:\`) behind a `mount_point` that is a UNC path (a drive mapped to a
     /// WSL share), so entries pinned under the letter still match this drive.
     pub letter_root: Option<PathBuf>,
@@ -145,6 +148,19 @@ pub fn path_available(path: &Path, drives: &[DriveInfo], include_network: bool) 
     imp::path_available(path, drives, include_network)
 }
 
+/// Ejects the optical drive at `mount_point` (e.g. `D:\` on Windows, `/media/...` on Linux).
+/// Blocking: call from a background thread.
+pub fn eject_optical(mount_point: &Path) -> Result<(), String> {
+    imp::eject_optical(mount_point)
+}
+
+/// Plays the medium in the optical drive at `mount_point` using the system's default player /
+/// AutoPlay `"play"` handler (Audio CD, DVD-Video, Blu-ray, etc.).
+/// Blocking: call from a background thread.
+pub fn play_optical(mount_point: &Path) -> Result<(), String> {
+    imp::play_optical(mount_point)
+}
+
 // ------------------------------------------------------------------------------------------------
 #[cfg(windows)]
 mod imp {
@@ -192,6 +208,17 @@ mod imp {
     #[link(name = "mpr")]
     unsafe extern "system" {
         fn WNetGetConnectionW(local: *const u16, remote: *mut u16, len: *mut u32) -> u32;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
     }
 
     #[link(name = "advapi32")]
@@ -319,6 +346,155 @@ mod imp {
         }
     }
 
+    /// True when the optical drive at `letter` currently has any disc in the tray (including
+    /// blank/unformatted media that has no mounted filesystem yet).
+    fn has_optical_media(letter: char) -> bool {
+        let path = wide(&format!("\\\\.\\{letter}:"));
+        unsafe {
+            // Access 0: enough for IOCTL_STORAGE_CHECK_VERIFY2, needs no administrator rights.
+            let h = CreateFileW(path.as_ptr(), 0, 3, std::ptr::null_mut(), 3, 0, 0);
+            if h == -1 || h == 0 {
+                return false;
+            }
+            let mut returned = 0u32;
+            let ok = DeviceIoControl(
+                h,
+                0x002D_0800, // IOCTL_STORAGE_CHECK_VERIFY2
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(h);
+            ok != 0
+        }
+    }
+
+    /// Extracts the ASCII drive letter from a path like `D:\` or `D:`.
+    fn path_drive_letter(path: &Path) -> Option<char> {
+        let s = path.to_string_lossy();
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            Some((b[0] as char).to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+
+    pub fn eject_optical(mount_point: &Path) -> Result<(), String> {
+        let letter = path_drive_letter(mount_point)
+            .ok_or_else(|| "Invalid optical drive path.".to_owned())?;
+        let device = wide(&format!("\\\\.\\{letter}:"));
+        unsafe {
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+            const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+            const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
+            const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+            let h = CreateFileW(device.as_ptr(), GENERIC_READ, 3, std::ptr::null_mut(), 3, 0, 0);
+            if h == -1 || h == 0 {
+                return Err(format!(
+                    "Could not open drive {letter}: ({})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut returned = 0u32;
+            // Best-effort lock & dismount so Windows flushes any cached filesystem metadata first.
+            let _ = DeviceIoControl(h, FSCTL_LOCK_VOLUME, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut());
+            let _ = DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut());
+            // Unlock the tray if software-locked.
+            let allow_removal: u8 = 0;
+            let _ = DeviceIoControl(
+                h,
+                IOCTL_STORAGE_MEDIA_REMOVAL,
+                &allow_removal as *const u8 as *const c_void,
+                1,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            let ok = DeviceIoControl(
+                h,
+                IOCTL_STORAGE_EJECT_MEDIA,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            let err = if ok == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            CloseHandle(h);
+            match err {
+                None => Ok(()),
+                Some(e) => Err(format!("Could not eject drive {letter}: ({e})")),
+            }
+        }
+    }
+
+    /// Finds a playable entry point on an optical disc when the shell `"play"` verb has no handler.
+    fn find_playable_target(root: &Path) -> Option<PathBuf> {
+        let dvd = root.join("VIDEO_TS").join("VIDEO_TS.IFO");
+        if dvd.is_file() {
+            return Some(dvd);
+        }
+        let bd = root.join("BDMV").join("index.bdmv");
+        if bd.is_file() {
+            return Some(bd);
+        }
+        // Audio CD: tracks appear as `.cda` files in the root directory.
+        if let Ok(rd) = std::fs::read_dir(root) {
+            let mut tracks: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cda"))
+                })
+                .collect();
+            tracks.sort();
+            if let Some(first) = tracks.into_iter().next() {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    pub fn play_optical(mount_point: &Path) -> Result<(), String> {
+        let letter = path_drive_letter(mount_point)
+            .ok_or_else(|| "Invalid optical drive path.".to_owned())?;
+        if !has_optical_media(letter) && space(&format!("{letter}:\\")).is_none() {
+            return Err(format!("No disc is inserted in {letter}:."));
+        }
+        let root_str = format!("{letter}:\\");
+        let verb = wide("play");
+        let file = wide(&root_str);
+        const SW_SHOWNORMAL: i32 = 1;
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            return Ok(());
+        }
+        if let Some(target) = find_playable_target(Path::new(&root_str)) {
+            return open::that(&target)
+                .map_err(|e| format!("Could not play disc in {letter}: ({e})"));
+        }
+        Err(format!("No media player is registered to play the disc in {letter}:."))
+    }
+
     // ---- background probes of network volumes ------------------------------------------------
 
     #[derive(Clone)]
@@ -330,6 +506,8 @@ mod imp {
         label: Option<String>,
         /// Local fixed volumes: Some(true) for USB / SD storage.
         bus: Option<bool>,
+        /// Optical drives: true when a disc is present in the tray (even if blank/unformatted).
+        media: bool,
     }
 
     /// A slow query (network share, WSL) that runs on its own thread, is repeated now and then, and never
@@ -396,11 +574,12 @@ mod imp {
             space: space(&format!("{letter}:\\")),
             label: None,
             bus: None,
+            media: true,
         }
     }
 
     fn probe_space(root: &str) -> ProbeResult {
-        ProbeResult { text: String::new(), space: space(root), label: None, bus: None }
+        ProbeResult { text: String::new(), space: space(root), label: None, bus: None, media: true }
     }
 
     /// The slow per-volume queries of a local drive. Any of them can stall for seconds while Windows is still
@@ -409,12 +588,20 @@ mod imp {
         let letter = key.chars().next().unwrap_or('C');
         let root = format!("{letter}:\\");
         let rootw = wide(&root);
-        let fixed = unsafe { GetDriveTypeW(rootw.as_ptr()) } == DRIVE_FIXED;
+        let ty = unsafe { GetDriveTypeW(rootw.as_ptr()) };
+        let sp = space(&root);
+        let lbl = volume_label(&root);
+        let media = if ty == DRIVE_CDROM {
+            sp.is_some() || lbl.is_some() || has_optical_media(letter)
+        } else {
+            true
+        };
         ProbeResult {
             text: String::new(),
-            space: space(&root),
-            label: volume_label(&root),
-            bus: if fixed { is_external_bus(letter) } else { None },
+            space: sp,
+            label: lbl,
+            bus: if ty == DRIVE_FIXED { is_external_bus(letter) } else { None },
+            media,
         }
     }
 
@@ -503,7 +690,7 @@ mod imp {
             .filter(|n| !n.is_empty() && !n.starts_with("docker-desktop"))
             .map(|n| format!("{}\t{n}", u8::from(running.iter().any(|r| r.eq_ignore_ascii_case(n)))))
             .collect();
-        ProbeResult { text: lines.join("\n"), space: None, label: None, bus: None }
+        ProbeResult { text: lines.join("\n"), space: None, label: None, bus: None, media: true }
     }
 
     // ---- WSL paths ----------------------------------------------------------------------------
@@ -595,15 +782,16 @@ mod imp {
                     pending = true; // first answer is on its way: don't flash an "unavailable" entry
                     continue;
                 }
-                let res = data.unwrap_or(ProbeResult { text: String::new(), space: None, label: None, bus: None });
+                let res = data.unwrap_or(ProbeResult { text: String::new(), space: None, label: None, bus: None, media: true });
                 let (total, available) = if probe.stale() { (0, 0) } else { res.space.unwrap_or((0, 0)) };
                 let (mount_point, name, letter_root) = describe_remote(&res.text, &root);
-                out.push(DriveInfo { mount_point, name, total, available, kind: DriveKind::Network, letter_root });
+                out.push(DriveInfo { mount_point, name, total, available, kind: DriveKind::Network, has_media: true, letter_root });
                 continue;
             }
 
             let hint = match ty {
-                DRIVE_REMOVABLE | DRIVE_CDROM => DriveKind::Removable,
+                DRIVE_REMOVABLE => DriveKind::Removable,
+                DRIVE_CDROM => DriveKind::Optical,
                 DRIVE_FIXED | DRIVE_RAMDISK => DriveKind::System, // a fixed one may turn out to be USB / SD below
                 _ => {
                     st.local.remove(&letter);
@@ -612,7 +800,13 @@ mod imp {
             };
             let probe = st.local.entry(letter).or_insert_with(|| Probe::new(letter.to_string(), probe_local));
             // Re-check quickly while the volume is still settling, calmly afterwards.
-            let settling = probe.data.as_ref().map_or(true, |r| r.space.is_none() || r.label.is_none());
+            let settling = probe.data.as_ref().map_or(true, |r| {
+                if hint == DriveKind::Optical {
+                    r.media && r.space.is_some() && r.label.is_none()
+                } else {
+                    r.space.is_none() || r.label.is_none()
+                }
+            });
             let res = probe.tick(if settling { Duration::from_millis(400) } else { Duration::from_secs(1) }).cloned();
             let Some(res) = res else {
                 pending = true; // first answer of this volume is still on its way
@@ -623,23 +817,35 @@ mod imp {
             }
             let external = ty == DRIVE_FIXED && st.bus.get(&letter).copied().unwrap_or(false);
             let kind = if external { DriveKind::Removable } else { hint };
+            let has_media = if kind == DriveKind::Optical { res.media } else { true };
             let (total, available) = match res.space {
                 Some(sp) => sp,
-                // An empty card reader or optical drive has no media: nothing to show.
+                // An empty card reader has no media: nothing to show. Optical drives stay listed so
+                // the user can see them and eject/open the tray.
                 None if kind == DriveKind::Removable => {
                     st.media_since.remove(&letter);
                     continue;
                 }
                 None => (0, 0),
             };
-            let since = *st.media_since.entry(letter).or_insert_with(Instant::now);
-            if kind == DriveKind::Removable && res.label.is_none() && since.elapsed() < LABEL_WAIT {
-                // The volume is there but not ready to report its label (typical right after plugging in).
-                pending = true;
-                continue;
+            if kind == DriveKind::Optical && !has_media {
+                st.media_since.remove(&letter);
+            } else {
+                let since = *st.media_since.entry(letter).or_insert_with(Instant::now);
+                let wait_label = match kind {
+                    DriveKind::Removable => res.label.is_none(),
+                    DriveKind::Optical => res.space.is_some() && res.label.is_none(),
+                    _ => false,
+                };
+                if wait_label && since.elapsed() < LABEL_WAIT {
+                    // The volume is there but not ready to report its label (typical right after inserting).
+                    pending = true;
+                    continue;
+                }
             }
             let name = match res.label.filter(|l| !l.is_empty()) {
                 Some(l) => l,
+                None if kind == DriveKind::Optical => "Optical Drive".to_owned(),
                 None if kind == DriveKind::Removable => "Removable Disk".to_owned(),
                 None => "Local Disk".to_owned(),
             };
@@ -649,6 +855,7 @@ mod imp {
                 total,
                 available,
                 kind,
+                has_media,
                 letter_root: None,
             });
         }
@@ -694,6 +901,7 @@ mod imp {
                     total,
                     available,
                     kind: DriveKind::Network,
+                    has_media: true,
                     letter_root: None,
                 });
             }
@@ -759,6 +967,9 @@ mod imp {
             }
             let prefix = &s[..2];
             return drives.iter().any(|d| {
+                if !d.has_media {
+                    return false;
+                }
                 let root = d.letter_root.as_ref().unwrap_or(&d.mount_point).to_string_lossy();
                 root.get(..2).is_some_and(|r| r.eq_ignore_ascii_case(prefix))
             });
@@ -806,8 +1017,14 @@ mod imp {
         for d in &disks {
             let mount = d.mount_point().to_path_buf();
             let fs = d.file_system().to_string_lossy().into_owned();
+            let dev = d.name().to_string_lossy().into_owned();
+            let is_optical = matches!(fs.to_ascii_lowercase().as_str(), "iso9660" | "udf")
+                || dev.starts_with("/dev/sr")
+                || dev.starts_with("/dev/cdrom");
             let kind = if is_network_fs(&fs) {
                 DriveKind::Network
+            } else if is_optical {
+                DriveKind::Optical
             } else if d.is_removable() || mount.starts_with("/media") || mount.starts_with("/run/media") {
                 DriveKind::Removable
             } else {
@@ -820,11 +1037,12 @@ mod imp {
                 }
             }
             out.push(DriveInfo {
-                name: d.name().to_string_lossy().into_owned(),
+                name: dev,
                 mount_point: mount,
                 total: d.total_space(),
                 available: d.available_space(),
                 kind,
+                has_media: true,
                 letter_root: None,
             });
         }
@@ -887,6 +1105,29 @@ mod imp {
             return true;
         }
         // Any listed mount below "/" that contains the path (the root mount has no parent and is skipped).
-        drives.iter().any(|d| d.mount_point.parent().is_some() && path.starts_with(&d.mount_point))
+        drives.iter().any(|d| d.has_media && d.mount_point.parent().is_some() && path.starts_with(&d.mount_point))
+    }
+
+    pub fn eject_optical(mount_point: &Path) -> Result<(), String> {
+        let status = std::process::Command::new("eject")
+            .arg(mount_point)
+            .status()
+            .map_err(|e| format!("Could not run `eject`: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Could not eject {} (exit status {status}).", mount_point.display()))
+        }
+    }
+
+    pub fn play_optical(mount_point: &Path) -> Result<(), String> {
+        let target = [
+            mount_point.join("VIDEO_TS").join("VIDEO_TS.IFO"),
+            mount_point.join("BDMV").join("index.bdmv"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| mount_point.to_path_buf());
+        open::that(&target).map_err(|e| format!("Could not play disc: {e}"))
     }
 }

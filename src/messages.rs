@@ -170,6 +170,10 @@ pub(crate) enum Action {
     ApplyUpdate,
     /// Context menu on a .lnk file: open the folder its target lives in and select the target.
     OpenShortcutLocation(PathBuf),
+    /// Play the medium in an optical drive using the system's media player / AutoPlay handler.
+    PlayOptical(PathBuf),
+    /// Eject the tray / medium of an optical drive.
+    EjectOptical(PathBuf),
 }
 
 /// Why a folder could not be opened.

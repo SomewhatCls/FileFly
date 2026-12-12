@@ -153,7 +153,11 @@ pub(crate) fn on_search_changed(tab: &mut Tab, show_hidden: bool, fmt: DateForma
     tab.rename = None;
     if !tab.search_query.is_empty() {
         let roots = if tab.chosen_search_scope == SearchScope::System {
-            load_drives(false).into_iter().filter(|d| d.kind != DriveKind::Network).map(|d| d.mount_point).collect()
+            load_drives(false)
+                .into_iter()
+                .filter(|d| d.kind != DriveKind::Network && d.has_media)
+                .map(|d| d.mount_point)
+                .collect()
         } else {
             vec![tab.dir.clone()]
         };

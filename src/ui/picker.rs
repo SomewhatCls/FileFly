@@ -850,9 +850,13 @@ impl Explorer {
                             for (head, kind) in [
                                 ("System drives", DriveKind::System),
                                 ("Removable drives", DriveKind::Removable),
+                                ("Optical drives", DriveKind::Optical),
                                 ("Network drives", DriveKind::Network),
                             ] {
-                                let group: Vec<&DriveInfo> = drives.iter().filter(|d| d.kind == kind).collect();
+                                let group: Vec<&DriveInfo> = drives
+                                    .iter()
+                                    .filter(|d| d.kind == kind && (d.kind != DriveKind::Optical || d.has_media))
+                                    .collect();
                                 if group.is_empty() {
                                     continue;
                                 }

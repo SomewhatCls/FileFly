@@ -33,7 +33,7 @@ pub(crate) use num_format::{Locale, ToFormattedString};
 pub(crate) use crate::drives::{
     DriveInfo, DriveKind,
     DriveWatchCtl,
-    clean_path, is_network_path, load_drives, path_available, spawn_watcher,
+    clean_path, eject_optical, is_network_path, load_drives, path_available, play_optical, spawn_watcher,
 };
 pub(crate) use crate::peers::{Peers, WinInfo, cursor_screen_pos, now_ms};
 pub(crate) use crate::waker::Waker;

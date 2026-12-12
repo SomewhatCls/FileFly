@@ -633,6 +633,32 @@ impl Explorer {
             }
             Action::CheckForUpdate => self.check_for_update(false),
             Action::ApplyUpdate => self.apply_update(),
+            Action::PlayOptical(mount) => {
+                let id = self.win.tabs[ti].id;
+                let (tx, ui) = (self.core.msg_tx.clone(), self.core.waker.clone());
+                std::thread::spawn(move || {
+                    if let Err(msg) = play_optical(&mount) {
+                        let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
+                        ui.wake();
+                    }
+                });
+            }
+            Action::EjectOptical(mount) => {
+                let id = self.win.tabs[ti].id;
+                let (tx, ui, ctl) = (
+                    self.core.msg_tx.clone(),
+                    self.core.waker.clone(),
+                    self.core.drive_ctl.clone(),
+                );
+                std::thread::spawn(move || {
+                    let res = eject_optical(&mount);
+                    ctl.poke();
+                    if let Err(msg) = res {
+                        let _ = tx.send(AppMsg::OpenFailed { tab: id, msg, retry: None });
+                    }
+                    ui.wake();
+                });
+            }
         }
     }
 }

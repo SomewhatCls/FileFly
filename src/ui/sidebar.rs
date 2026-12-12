@@ -103,10 +103,16 @@ fn drive_title(d: &DriveInfo) -> String {
     }
 }
 
-/// "624.8 GB free of 753.7 GB" or "Not available".
+/// "624.8 GB free of 753.7 GB", "No disc inserted", "Disc inserted", or "Not available".
 fn drive_info(d: &DriveInfo) -> String {
-    if d.total == 0 {
-        "Not available".to_owned()
+    if d.kind == DriveKind::Optical && !d.has_media {
+        "No disc inserted".to_owned()
+    } else if d.total == 0 {
+        if d.kind == DriveKind::Optical {
+            "Disc inserted".to_owned()
+        } else {
+            "Not available".to_owned()
+        }
     } else {
         format!("{} free of {}", format_size(d.available), format_size(d.total))
     }
@@ -646,11 +652,12 @@ impl Explorer {
                                     section_label(ui, &m, &pal, "Nothing pinned");
                                 }
 
-                                // System drives, removable drives and network drives are listed apart.
+                                // System, removable, optical and network drives are listed apart.
                                 let mut any_drive = false;
                                 for (title, kind) in [
                                     ("System drives", DriveKind::System),
                                     ("Removable drives", DriveKind::Removable),
+                                    ("Optical drives", DriveKind::Optical),
                                     ("Network drives", DriveKind::Network),
                                 ] {
                                     let group: Vec<&DriveInfo> =
@@ -679,14 +686,35 @@ impl Explorer {
                                         } else {
                                             drive_card(ui, &m, &pal, d, active)
                                         };
-                                        if let Some(ps) = &dragging {
-                                            drag_drop_zone(ui, &pal, &m, resp.rect, &d.mount_point, ps);
+                                        if d.kind != DriveKind::Optical {
+                                            if let Some(ps) = &dragging {
+                                                drag_drop_zone(ui, &pal, &m, resp.rect, &d.mount_point, ps);
+                                            }
                                         }
-                                        if resp.clicked() {
+                                        let can_open = d.kind != DriveKind::Optical || d.has_media;
+                                        if resp.clicked() && can_open {
                                             actions.push(Action::Navigate(d.mount_point.clone()));
-                                        } else if resp.middle_clicked() {
+                                        } else if resp.middle_clicked() && can_open {
                                             actions.push(Action::NewTabAt(d.mount_point.clone()));
                                         }
+                                        scroll_context_menu(&resp, |ui| {
+                                            let no_disc = (!can_open).then_some("No disc inserted");
+                                            if menu_item_tip(ui, &m, &pal, Some("external"), "Open", None, can_open, no_disc) {
+                                                actions.push(Action::Navigate(d.mount_point.clone()));
+                                            }
+                                            if menu_item_tip(ui, &m, &pal, Some("new_tab"), "Open in new tab", None, can_open, no_disc) {
+                                                actions.push(Action::NewTabAt(d.mount_point.clone()));
+                                            }
+                                            if d.kind == DriveKind::Optical {
+                                                ui.separator();
+                                                if menu_item_tip(ui, &m, &pal, None, "Play", None, d.has_media, no_disc) {
+                                                    actions.push(Action::PlayOptical(d.mount_point.clone()));
+                                                }
+                                                if menu_item(ui, &m, &pal, Some("up"), "Eject", None, true) {
+                                                    actions.push(Action::EjectOptical(d.mount_point.clone()));
+                                                }
+                                            }
+                                        });
                                     }
                                 }
                                 if !any_drive && !collapsed {
