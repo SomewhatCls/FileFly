@@ -580,10 +580,10 @@ pub(crate) fn table_ui(
                             .and_then(|x| x.to_str())
                             .is_some_and(|x| x.eq_ignore_ascii_case("iso") || x.eq_ignore_ascii_case("img"))
                     {
-                        if menu_item(ui, m, pal, Some("drive"), "Mount", None, true) {
+                        if menu_item(ui, m, pal, Some("disc"), "Mount", None, true) {
                             actions.push(Action::MountDiscImage(p.clone()));
                         }
-                        if menu_item(ui, m, pal, Some("drive"), "Burn disc image", None, true) {
+                        if menu_item(ui, m, pal, Some("disc"), "Burn disc image", None, true) {
                             actions.push(Action::BurnDiscImage(p.clone()));
                         }
                     }

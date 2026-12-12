@@ -54,8 +54,9 @@ fn draw_nav_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, icon: &st
 /// Drive icon. An unreachable network share gets the built-in icon: asking the shell for its
 /// icon can block on the network.
 fn draw_drive_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, d: &DriveInfo) {
+    let fallback = if d.kind == DriveKind::Optical { "disc" } else { "drive" };
     if d.total == 0 && d.kind == DriveKind::Network {
-        draw_icon(ui, c, size, "drive", pal.text);
+        draw_icon(ui, c, size, fallback, pal.text);
     } else {
         draw_path_icon(
             ui,
@@ -63,7 +64,7 @@ fn draw_drive_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, d: &Dri
             size,
             &make_icon_key(true, None, &d.mount_point),
             &d.mount_point,
-            "drive",
+            fallback,
             pal.text,
         );
     }
@@ -692,8 +693,12 @@ impl Explorer {
                                             }
                                         }
                                         let can_open = d.kind != DriveKind::Optical || d.has_media;
-                                        if resp.clicked() && can_open {
-                                            actions.push(Action::Navigate(d.mount_point.clone()));
+                                        if resp.clicked() {
+                                            if can_open {
+                                                actions.push(Action::Navigate(d.mount_point.clone()));
+                                            } else {
+                                                actions.push(Action::EmptyOpticalNotice(d.mount_point.clone()));
+                                            }
                                         } else if resp.middle_clicked() && can_open {
                                             actions.push(Action::NewTabAt(d.mount_point.clone()));
                                         }
@@ -710,20 +715,21 @@ impl Explorer {
                                             }
                                             if d.kind == DriveKind::Optical {
                                                 ui.separator();
-                                                match d.optical_action {
+                                                match &d.optical_action {
                                                     Some(OpticalAction::Play) => {
-                                                        if menu_item(ui, &m, &pal, None, "Play", None, true) {
+                                                        if menu_item(ui, &m, &pal, Some("disc_play"), "Play", None, true) {
                                                             actions.push(Action::PlayOptical(d.mount_point.clone()));
                                                         }
                                                     }
-                                                    Some(OpticalAction::Run) => {
-                                                        if menu_item(ui, &m, &pal, Some("app"), "Run", None, true) {
+                                                    Some(OpticalAction::Run(label)) => {
+                                                        let text = label.as_deref().unwrap_or("Run");
+                                                        if menu_item(ui, &m, &pal, Some("app"), text, None, true) {
                                                             actions.push(Action::RunOptical(d.mount_point.clone()));
                                                         }
                                                     }
                                                     None => {}
                                                 }
-                                                if menu_item(ui, &m, &pal, Some("up"), "Eject", None, true) {
+                                                if menu_item(ui, &m, &pal, Some("eject"), "Eject", None, true) {
                                                     actions.push(Action::EjectOptical(d.mount_point.clone()));
                                                 }
                                                 if !d.has_media
@@ -733,6 +739,11 @@ impl Explorer {
                                                 }
                                             }
                                             ui.separator();
+                                            #[cfg(windows)]
+                                            if menu_item(ui, &m, &pal, Some("info"), "Properties", None, true) {
+                                                actions.push(Action::DriveProperties(d.mount_point.clone()));
+                                            }
+                                            #[cfg(not(windows))]
                                             if menu_item_tip(ui, &m, &pal, Some("info"), "Properties", None, can_open, no_disc) {
                                                 actions.push(Action::Properties(d.mount_point.clone(), context_menu_pos(ui)));
                                             }
