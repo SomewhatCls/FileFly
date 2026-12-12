@@ -52,17 +52,23 @@ fn draw_nav_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, icon: &st
 }
 
 /// Drive icon. An unreachable network share gets the built-in icon: asking the shell for its
-/// icon can block on the network.
+/// icon can block on the network. Optical drives include media state and disc label in their
+/// cache key so inserting, ejecting, or swapping a disc refreshes the shell icon live.
 fn draw_drive_icon(ui: &mut Ui, pal: &Palette, c: egui::Pos2, size: f32, d: &DriveInfo) {
     let fallback = if d.kind == DriveKind::Optical { "disc" } else { "drive" };
     if d.total == 0 && d.kind == DriveKind::Network {
         draw_icon(ui, c, size, fallback, pal.text);
     } else {
+        let key = if d.kind == DriveKind::Optical {
+            format!("optical:{}:{}:{}", d.mount_point.display(), u8::from(d.has_media), d.name)
+        } else {
+            make_icon_key(true, None, &d.mount_point)
+        };
         draw_path_icon(
             ui,
             c,
             size,
-            &make_icon_key(true, None, &d.mount_point),
+            &key,
             &d.mount_point,
             fallback,
             pal.text,
@@ -129,8 +135,8 @@ fn drive_fraction(d: &DriveInfo) -> f32 {
     }
 }
 
-fn drive_fill_color(pal: &Palette, frac: f32) -> Color32 {
-    if frac > 0.9 {
+fn drive_fill_color(pal: &Palette, frac: f32, kind: DriveKind) -> Color32 {
+    if kind != DriveKind::Optical && frac > 0.9 {
         Color32::from_rgb(0xC4, 0x2B, 0x1C)
     } else {
         pal.accent
@@ -406,7 +412,7 @@ pub(crate) fn drive_card(
         .rect_filled(bar, CornerRadius::same(2), pal.divider);
     let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar_h));
     ui.painter()
-        .rect_filled(fill, CornerRadius::same(2), drive_fill_color(pal, frac));
+        .rect_filled(fill, CornerRadius::same(2), drive_fill_color(pal, frac, d.kind));
     paint_text(
         ui,
         Rect::from_min_max(
@@ -480,7 +486,7 @@ pub(crate) fn drive_collapsed(
     let radius = ring_radius(m);
 
     let frac = drive_fraction(d);
-    paint_ring(ui, c, radius, ring_thick(m), frac, pal.divider, drive_fill_color(pal, frac));
+    paint_ring(ui, c, radius, ring_thick(m), frac, pal.divider, drive_fill_color(pal, frac, d.kind));
 
     match drive_letter(d) {
         Some(text) => {
@@ -697,7 +703,7 @@ impl Explorer {
                                             if can_open {
                                                 actions.push(Action::Navigate(d.mount_point.clone()));
                                             } else {
-                                                actions.push(Action::EmptyOpticalNotice(d.mount_point.clone()));
+                                                actions.push(Action::EmptyOpticalNotice);
                                             }
                                         } else if resp.middle_clicked() && can_open {
                                             actions.push(Action::NewTabAt(d.mount_point.clone()));

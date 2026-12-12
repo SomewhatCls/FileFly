@@ -193,6 +193,11 @@ impl Inner {
         if self.current.as_deref() == Some(dir) {
             return;
         }
+        // Optical discs are read-only, and holding an open directory watch handle on them can
+        // block Eject / ISO unmount on Windows.
+        if crate::drives::is_optical_path(dir) {
+            return;
+        }
         // Without a sink nobody needs deep size changes, so every watch is shallow.
         let root = dir.parent().is_none();
         let network = crate::drives::is_network_path(dir);

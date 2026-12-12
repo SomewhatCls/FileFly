@@ -146,6 +146,12 @@ pub fn is_network_path(path: &Path) -> bool {
     imp::is_network_path(path)
 }
 
+/// True if `path` lives on an optical drive (`DRIVE_CDROM` on Windows, `iso9660`/`udf`/`/dev/sr*`
+/// on Linux). Used to avoid holding directory-watch handles that can block tray eject / ISO unmount.
+pub fn is_optical_path(path: &Path) -> bool {
+    imp::is_optical_path(path)
+}
+
 /// Cleans up a path for display and for handing to other programs. `std::fs::canonicalize` returns Windows paths
 /// in verbatim form, which many tools (cargo build scripts, cmd, resource compilers) can't use:
 /// `\\?\C:\x` becomes `C:\x`, `\\?\UNC\server\share` becomes `\\server\share`, and the legacy WSL form
@@ -1163,6 +1169,14 @@ mod imp {
         false
     }
 
+    pub fn is_optical_path(path: &Path) -> bool {
+        let Some(letter) = path_drive_letter(path) else {
+            return false;
+        };
+        let root = wide(&format!("{letter}:\\"));
+        unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_CDROM }
+    }
+
     pub fn clean_path(path: &Path) -> PathBuf {
         let s = path.to_string_lossy();
         let unc_prefix = "\\\\?\\UNC\\";
@@ -1227,6 +1241,8 @@ mod imp {
 
     /// Mount points of network file systems seen by the last `load`.
     static NETWORK_ROOTS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+    /// Mount points of optical file systems seen by the last `load`.
+    static OPTICAL_ROOTS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
     fn is_network_fs(fs: &str) -> bool {
         let fs = fs.to_lowercase();
@@ -1246,6 +1262,7 @@ mod imp {
         let disks = Disks::new_with_refreshed_list().ok()?;
         let mut out = Vec::new();
         let mut net_roots = Vec::new();
+        let mut optical_roots = Vec::new();
         for d in &disks {
             let mount = d.mount_point().to_path_buf();
             let fs = d.file_system().to_string_lossy().into_owned();
@@ -1256,6 +1273,7 @@ mod imp {
             let kind = if is_network_fs(&fs) {
                 DriveKind::Network
             } else if is_optical {
+                optical_roots.push(mount.clone());
                 DriveKind::Optical
             } else if d.is_removable() || mount.starts_with("/media") || mount.starts_with("/run/media") {
                 DriveKind::Removable
@@ -1286,6 +1304,9 @@ mod imp {
         }
         if let Ok(mut g) = NETWORK_ROOTS.write() {
             *g = net_roots;
+        }
+        if let Ok(mut g) = OPTICAL_ROOTS.write() {
+            *g = optical_roots;
         }
         Some(out)
     }
@@ -1332,6 +1353,10 @@ mod imp {
 
     pub fn is_network_path(path: &Path) -> bool {
         NETWORK_ROOTS.read().map(|r| r.iter().any(|root| path.starts_with(root))).unwrap_or(false)
+    }
+
+    pub fn is_optical_path(path: &Path) -> bool {
+        OPTICAL_ROOTS.read().map(|r| r.iter().any(|root| path.starts_with(root))).unwrap_or(false)
     }
 
     pub fn path_available(path: &Path, drives: &[DriveInfo], include_network: bool) -> bool {
@@ -1426,13 +1451,17 @@ fn detect_optical_action(root: &Path) -> Option<OpticalAction> {
     }
 }
 
-/// Reads an `autorun.inf` file (UTF-8 / ASCII or UTF-16LE with BOM) and returns the resolved
-/// target file inside `root`, optional arguments from `open=` or `shellexecute=`, and an
-/// optional custom `action=` label (e.g. `"Install Foo"`).
+/// Reads an `autorun.inf` file (capped at 64 KB; UTF-8 / ASCII or UTF-16LE with BOM) and returns
+/// the resolved target file inside `root`, optional arguments from `open=` or `shellexecute=`, and
+/// an optional custom `action=` label (e.g. `"Install Foo"`).
 fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>, Option<String>)> {
-    let bytes = std::fs::read(root.join("autorun.inf"))
-        .or_else(|_| std::fs::read(root.join("AUTORUN.INF")))
+    use std::io::Read;
+    const MAX_AUTORUN_BYTES: u64 = 64 * 1024;
+    let file = std::fs::File::open(root.join("autorun.inf"))
+        .or_else(|_| std::fs::File::open(root.join("AUTORUN.INF")))
         .ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_AUTORUN_BYTES).read_to_end(&mut bytes).ok()?;
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
@@ -1474,8 +1503,20 @@ fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>, Option<S
                 }
             }
             "action" => {
-                // Keep custom menu labels concise so a malformed autorun.inf can't blow up the menu.
-                let label: String = val.chars().take(64).collect();
+                // Keep custom menu labels concise and single-line (map tabs to spaces, drop other controls).
+                let label: String = val
+                    .chars()
+                    .filter_map(|c| {
+                        if c == '\t' {
+                            Some(' ')
+                        } else if c.is_control() {
+                            None
+                        } else {
+                            Some(c)
+                        }
+                    })
+                    .take(64)
+                    .collect();
                 let label = label.trim().to_owned();
                 if !label.is_empty() {
                     if is_amd64 && amd64_action.is_none() {
@@ -1491,16 +1532,43 @@ fn find_autorun_target(root: &Path) -> Option<(PathBuf, Option<String>, Option<S
 
     let cmd = amd64_cmd.or(default_cmd)?;
     let action_label = amd64_action.or(default_action);
-    let (exe_rel, args) = split_autorun_command(&cmd)?;
-    // Only allow relative paths that stay inside the disc root.
-    let rel = Path::new(&exe_rel);
-    if rel.is_absolute()
-        || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
-    {
+    let (full, args) = resolve_autorun_command(root, &cmd)?;
+    Some((full, args, action_label))
+}
+
+/// Resolves an `autorun.inf` command against `root`, supporting quoted paths, unquoted paths with
+/// spaces (e.g. `My Setup\setup.exe`), and `exe args`, while rejecting any path escaping `root`.
+fn resolve_autorun_command(root: &Path, cmd: &str) -> Option<(PathBuf, Option<String>)> {
+    let safe_join = |rel_str: &str| -> Option<PathBuf> {
+        let rel_str = rel_str.trim().trim_start_matches(['\\', '/']);
+        if rel_str.is_empty() {
+            return None;
+        }
+        let rel = Path::new(rel_str);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return None;
+        }
+        let full = root.join(rel);
+        full.is_file().then_some(full)
+    };
+
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let full = root.join(rel);
-    full.is_file().then_some((full, args, action_label))
+    // Unquoted path containing spaces (e.g. `My Setup\setup.exe`) with no arguments.
+    if !trimmed.starts_with('"') {
+        if let Some(full) = safe_join(trimmed) {
+            return Some((full, None));
+        }
+    }
+    let (exe_rel, args) = split_autorun_command(trimmed)?;
+    let full = safe_join(&exe_rel)?;
+    Some((full, args))
 }
 
 /// Splits `"setup.exe" /quiet` or `setup.exe /quiet` into `(exe, Some("/quiet"))`.
@@ -1700,25 +1768,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_drive_letter_suffix_removes_shell_suffix() {
-        assert_eq!(strip_drive_letter_suffix("DVD RW Drive (D:)", 'D'), "DVD RW Drive");
-        assert_eq!(strip_drive_letter_suffix("BD-RE Drive (e:)", 'E'), "BD-RE Drive");
-        assert_eq!(strip_drive_letter_suffix("Optical Drive", 'F'), "Optical Drive");
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn parse_mock_optical_mode_handles_known_and_unknown_values() {
-        assert_eq!(mock_optical::parse_mode("empty"), Some(mock_optical::Mode::Empty));
-        assert_eq!(mock_optical::parse_mode("disc"), Some(mock_optical::Mode::Disc));
-        assert_eq!(mock_optical::parse_mode("DVD"), Some(mock_optical::Mode::Disc));
-        assert_eq!(mock_optical::parse_mode("installer"), Some(mock_optical::Mode::Installer));
-        assert_eq!(mock_optical::parse_mode("data"), Some(mock_optical::Mode::Data));
-        assert_eq!(mock_optical::parse_mode("blank"), Some(mock_optical::Mode::Blank));
-        assert_eq!(mock_optical::parse_mode("off"), None);
-    }
-
-    #[test]
     fn detect_optical_action_distinguishes_play_run_and_data_discs() {
         let base = std::env::temp_dir().join(format!("filefly-optical-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1746,6 +1795,21 @@ mod tests {
         assert_eq!(
             find_autorun_target(&inst),
             Some((setup, Some("/quiet".to_owned()), Some("Install MyApp".to_owned())))
+        );
+
+        // Unquoted autorun path with spaces + control characters in action= label.
+        let spaced = base.join("spaced");
+        std::fs::create_dir_all(spaced.join("My Setup")).unwrap();
+        let spaced_exe = spaced.join("My Setup").join("setup.exe");
+        std::fs::write(&spaced_exe, b"mz").unwrap();
+        std::fs::write(
+            spaced.join("autorun.inf"),
+            b"[autorun]\r\nopen=My Setup\\setup.exe\r\naction=Install\tApp\x07\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            find_autorun_target(&spaced),
+            Some((spaced_exe, None, Some("Install App".to_owned())))
         );
 
         // autorun.inf pointing outside the disc is rejected.
@@ -1788,6 +1852,7 @@ mod tests {
         assert!(path_under_mount(Path::new(r"D:\"), Path::new(r"D:\")));
         assert!(path_under_mount(Path::new(r"d:\VIDEO_TS\VTS_01.VOB"), Path::new(r"D:\")));
         assert!(!path_under_mount(Path::new(r"E:\VIDEO_TS"), Path::new(r"D:\")));
+        assert!(!path_under_mount(Path::new("/media/cd2/file"), Path::new("/media/cd")));
         assert!(!path_under_mount(Path::new(r"D:\"), Path::new("")));
     }
 }

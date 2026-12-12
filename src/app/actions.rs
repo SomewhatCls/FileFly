@@ -685,10 +685,8 @@ impl Explorer {
                     ui.wake();
                 });
             }
-            Action::EmptyOpticalNotice(mount) => {
-                let label = mount.display().to_string();
-                let label = label.trim_end_matches(['\\', '/']);
-                self.win.tabs[ti].notice = Some(Notice::info(format!("No disc is inserted in {label}.")));
+            Action::EmptyOpticalNotice => {
+                self.win.tabs[ti].error("No disc inserted.");
             }
             #[cfg(windows)]
             Action::DriveProperties(mount) => {
