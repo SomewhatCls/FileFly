@@ -110,9 +110,11 @@ fn drive_title(d: &DriveInfo) -> String {
     }
 }
 
-/// "624.8 GB free of 753.7 GB", "No disc inserted", "Disc inserted", or "Not available".
+/// "624.8 GB free of 753.7 GB", "Reading disc...", "No disc inserted", "Disc inserted", or "Not available".
 fn drive_info(d: &DriveInfo) -> String {
-    if d.kind == DriveKind::Optical && !d.has_media {
+    if d.kind == DriveKind::Optical && d.media_reading {
+        "Reading disc...".to_owned()
+    } else if d.kind == DriveKind::Optical && !d.has_media {
         "No disc inserted".to_owned()
     } else if d.total == 0 {
         if d.kind == DriveKind::Optical {
@@ -698,25 +700,33 @@ impl Explorer {
                                                 drag_drop_zone(ui, &pal, &m, resp.rect, &d.mount_point, ps);
                                             }
                                         }
-                                        let can_open = d.kind != DriveKind::Optical || d.has_media;
+                                        let can_open = d.kind != DriveKind::Optical || (d.has_media && !d.media_reading);
                                         if resp.clicked() {
                                             if can_open {
                                                 actions.push(Action::Navigate(d.mount_point.clone()));
+                                            } else if d.media_reading {
+                                                actions.push(Action::ReadingOpticalNotice);
                                             } else {
-                                                actions.push(Action::EmptyOpticalNotice);
+                                                actions.push(Action::CheckOpticalEmpty(d.mount_point.clone()));
                                             }
                                         } else if resp.middle_clicked() && can_open {
                                             actions.push(Action::NewTabAt(d.mount_point.clone()));
                                         }
                                         scroll_context_menu(&resp, |ui| {
-                                            let no_disc = (!can_open).then_some("No disc inserted");
-                                            if menu_item_tip(ui, &m, &pal, Some("external"), "Open", None, can_open, no_disc) {
+                                            let disabled_tip = if can_open {
+                                                None
+                                            } else if d.media_reading {
+                                                Some("Reading disc...")
+                                            } else {
+                                                Some("No disc inserted")
+                                            };
+                                            if menu_item_tip(ui, &m, &pal, Some("external"), "Open", None, can_open, disabled_tip) {
                                                 actions.push(Action::Navigate(d.mount_point.clone()));
                                             }
-                                            if menu_item_tip(ui, &m, &pal, Some("new_tab"), "Open in new tab", None, can_open, no_disc) {
+                                            if menu_item_tip(ui, &m, &pal, Some("new_tab"), "Open in new tab", None, can_open, disabled_tip) {
                                                 actions.push(Action::NewTabAt(d.mount_point.clone()));
                                             }
-                                            if menu_item_tip(ui, &m, &pal, Some("external"), "Open in new window", None, can_open, no_disc) {
+                                            if menu_item_tip(ui, &m, &pal, Some("external"), "Open in new window", None, can_open, disabled_tip) {
                                                 actions.push(Action::NewWindow(Some(d.mount_point.clone()), None));
                                             }
                                             if d.kind == DriveKind::Optical {
@@ -739,6 +749,7 @@ impl Explorer {
                                                     actions.push(Action::EjectOptical(d.mount_point.clone()));
                                                 }
                                                 if !d.has_media
+                                                    && !d.media_reading
                                                     && menu_item(ui, &m, &pal, Some("chevron_down"), "Close tray", None, true)
                                                 {
                                                     actions.push(Action::CloseTrayOptical(d.mount_point.clone()));
@@ -750,7 +761,7 @@ impl Explorer {
                                                 actions.push(Action::DriveProperties(d.mount_point.clone()));
                                             }
                                             #[cfg(not(windows))]
-                                            if menu_item_tip(ui, &m, &pal, Some("info"), "Properties", None, can_open, no_disc) {
+                                            if menu_item_tip(ui, &m, &pal, Some("info"), "Properties", None, can_open, disabled_tip) {
                                                 actions.push(Action::Properties(d.mount_point.clone(), context_menu_pos(ui)));
                                             }
                                         });

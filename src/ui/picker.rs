@@ -855,7 +855,7 @@ impl Explorer {
                             ] {
                                 let group: Vec<&DriveInfo> = drives
                                     .iter()
-                                    .filter(|d| d.kind == kind && (d.kind != DriveKind::Optical || d.has_media))
+                                    .filter(|d| d.kind == kind && (d.kind != DriveKind::Optical || (d.has_media && !d.media_reading)))
                                     .collect();
                                 if group.is_empty() {
                                     continue;

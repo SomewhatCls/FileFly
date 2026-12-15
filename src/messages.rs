@@ -178,8 +178,11 @@ pub(crate) enum Action {
     EjectOptical(PathBuf),
     /// Close a motorized optical drive tray.
     CloseTrayOptical(PathBuf),
-    /// User clicked an empty optical drive in the sidebar: show an error notice.
-    EmptyOpticalNotice,
+    /// User clicked an optical drive whose cached state is empty: check live whether it's empty,
+    /// spinning up / reading, or already ready to open.
+    CheckOpticalEmpty(PathBuf),
+    /// User clicked an optical drive while a newly inserted disc is still being read.
+    ReadingOpticalNotice,
     /// Open the native Windows Drive Properties dialog (`SHObjectProperties`) for a drive.
     #[cfg(windows)]
     DriveProperties(PathBuf),

@@ -685,8 +685,41 @@ impl Explorer {
                     ui.wake();
                 });
             }
-            Action::EmptyOpticalNotice => {
-                self.win.tabs[ti].error("No disc inserted.");
+            Action::CheckOpticalEmpty(mount) => {
+                let tab = &self.win.tabs[ti];
+                let (id, seq) = (tab.id, tab.nav_seq);
+                let (tx, ui, ctl) = (
+                    self.core.msg_tx.clone(),
+                    self.core.waker.clone(),
+                    self.core.drive_ctl.clone(),
+                );
+                ctl.poke();
+                std::thread::spawn(move || {
+                    let msg = match crate::drives::probe_optical_readiness(&mount) {
+                        crate::drives::OpticalReadiness::Ready => AppMsg::NavResolved {
+                            tab: id,
+                            seq,
+                            requested: mount.clone(),
+                            select: None,
+                            result: Ok(mount),
+                        },
+                        crate::drives::OpticalReadiness::Reading => AppMsg::OpenFailed {
+                            tab: id,
+                            msg: "Disc is still being read. Please wait a moment.".to_owned(),
+                            retry: None,
+                        },
+                        crate::drives::OpticalReadiness::Empty => AppMsg::OpenFailed {
+                            tab: id,
+                            msg: "No disc inserted.".to_owned(),
+                            retry: None,
+                        },
+                    };
+                    let _ = tx.send(msg);
+                    ui.wake();
+                });
+            }
+            Action::ReadingOpticalNotice => {
+                self.win.tabs[ti].error("Disc is still being read. Please wait a moment.");
             }
             #[cfg(windows)]
             Action::DriveProperties(mount) => {
