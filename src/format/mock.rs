@@ -17,6 +17,7 @@ struct MockState {
     fs: String,
     total: u64,
     used: u64,
+    ejected: bool,
 }
 
 fn mode_from_env() -> Option<Mode> {
@@ -42,6 +43,7 @@ fn state() -> Option<&'static Mutex<MockState>> {
                     fs: "FAT32".to_owned(),
                     total: 32 * GIB,
                     used: 14_200_000_000,
+                    ejected: false,
                 },
                 Mode::Large => MockState {
                     mode,
@@ -49,6 +51,7 @@ fn state() -> Option<&'static Mutex<MockState>> {
                     fs: "exFAT".to_owned(),
                     total: 128 * GIB,
                     used: 42_500_000_000,
+                    ejected: false,
                 },
                 Mode::ReadOnly => MockState {
                     mode,
@@ -56,6 +59,7 @@ fn state() -> Option<&'static Mutex<MockState>> {
                     fs: "FAT32".to_owned(),
                     total: 16 * GIB,
                     used: 3_100_000_000,
+                    ejected: false,
                 },
                 Mode::Fail => MockState {
                     mode,
@@ -63,6 +67,7 @@ fn state() -> Option<&'static Mutex<MockState>> {
                     fs: "NTFS".to_owned(),
                     total: 32 * GIB,
                     used: 5_400_000_000,
+                    ejected: false,
                 },
             };
             Some(Mutex::new(st))
@@ -88,6 +93,9 @@ pub(crate) fn is_mock_mount(path: &Path) -> bool {
 /// Returns a simulated removable `DriveInfo` when `FILEFLY_MOCK_REMOVABLE` is set.
 pub(crate) fn mock_drive() -> Option<DriveInfo> {
     let g = state()?.lock().ok()?;
+    if g.ejected {
+        return None;
+    }
     Some(DriveInfo {
         mount_point: mock_mount_point(),
         name: g.label.clone(),
@@ -153,4 +161,22 @@ pub(crate) fn run_mock_format(
         g.used = 0;
     }
     Ok(())
+}
+
+pub(crate) fn eject_mock(mount_point: &Path) -> Option<Result<(), String>> {
+    if !is_mock_mount(mount_point) {
+        return None;
+    }
+    let mtx = state()?;
+    std::thread::sleep(Duration::from_millis(250));
+    let Ok(mut g) = mtx.lock() else {
+        return Some(Err("Simulated drive is no longer available.".to_owned()));
+    };
+    if g.mode == Mode::Fail {
+        return Some(Err(
+            "Drive is in use by another program. Close open files on it and try again.".to_owned(),
+        ));
+    }
+    g.ejected = true;
+    Some(Ok(()))
 }

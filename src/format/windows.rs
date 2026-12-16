@@ -41,10 +41,82 @@ unsafe extern "system" {
         overlapped: *mut c_void,
     ) -> i32;
     fn CloseHandle(h: isize) -> i32;
+    fn FlushFileBuffers(h: isize) -> i32;
     fn GetLastError() -> u32;
     fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
     fn GetProcAddress(module: isize, proc_name: *const u8) -> *const c_void;
     fn FreeLibrary(module: isize) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct SpDeviceInterfaceData {
+    cb_size: u32,
+    interface_class_guid: Guid,
+    flags: u32,
+    reserved: usize,
+}
+
+#[repr(C)]
+struct SpDevinfoData {
+    cb_size: u32,
+    class_guid: Guid,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+#[link(name = "setupapi")]
+unsafe extern "system" {
+    fn SetupDiGetClassDevsW(
+        class_guid: *const Guid,
+        enumerator: *const u16,
+        hwnd_parent: isize,
+        flags: u32,
+    ) -> isize;
+    fn SetupDiEnumDeviceInterfaces(
+        device_info_set: isize,
+        device_info_data: *const SpDevinfoData,
+        interface_class_guid: *const Guid,
+        member_index: u32,
+        device_interface_data: *mut SpDeviceInterfaceData,
+    ) -> i32;
+    fn SetupDiGetDeviceInterfaceDetailW(
+        device_info_set: isize,
+        device_interface_data: *const SpDeviceInterfaceData,
+        device_interface_detail_data: *mut c_void,
+        device_interface_detail_data_size: u32,
+        required_size: *mut u32,
+        device_info_data: *mut SpDevinfoData,
+    ) -> i32;
+    fn SetupDiDestroyDeviceInfoList(device_info_set: isize) -> i32;
+}
+
+#[link(name = "cfgmgr32")]
+unsafe extern "system" {
+    fn CM_Get_Parent(parent: *mut u32, dev_inst: u32, flags: u32) -> u32;
+    fn CM_Get_DevNode_Registry_PropertyW(
+        dev_inst: u32,
+        property: u32,
+        reg_data_type: *mut u32,
+        buffer: *mut c_void,
+        length: *mut u32,
+        flags: u32,
+    ) -> u32;
+    fn CM_Request_Device_EjectW(
+        dev_inst: u32,
+        veto_type: *mut u32,
+        veto_name: *mut u16,
+        name_length: u32,
+        flags: u32,
+    ) -> u32;
 }
 
 const DRIVE_REMOVABLE: u32 = 2;
@@ -598,4 +670,319 @@ pub(super) fn execute_format(
     Err(ctx
         .error
         .unwrap_or_else(|| "Windows could not complete the format.".to_owned()))
+}
+
+// ---- safe removable drive ejection -------------------------------------------------------------
+
+#[repr(C)]
+struct StorageDeviceNumber {
+    device_type: u32,
+    device_number: u32,
+    partition_number: u32,
+}
+
+fn storage_device_number_from_wide(path_w: &[u16]) -> Option<(u32, u32)> {
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+    unsafe {
+        let h = CreateFileW(path_w.as_ptr(), 0, 3, std::ptr::null_mut(), 3, 0, 0);
+        if h == -1 || h == 0 {
+            return None;
+        }
+        let mut num = StorageDeviceNumber { device_type: 0, device_number: 0, partition_number: 0 };
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            std::ptr::null(),
+            0,
+            &mut num as *mut StorageDeviceNumber as *mut c_void,
+            size_of::<StorageDeviceNumber>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(h);
+        (ok != 0).then_some((num.device_type, num.device_number))
+    }
+}
+
+fn devnode_capabilities(dev_inst: u32) -> u32 {
+    const CM_DRP_CAPABILITIES: u32 = 0x0000_0010;
+    let mut caps = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    let mut reg_ty = 0u32;
+    let cr = unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            dev_inst,
+            CM_DRP_CAPABILITIES,
+            &mut reg_ty,
+            &mut caps as *mut u32 as *mut c_void,
+            &mut len,
+            0,
+        )
+    };
+    if cr == 0 { caps } else { 0 }
+}
+
+/// Finds the PnP `DEVINST` of the removable device hosting drive `letter` (via `GUID_DEVINTERFACE_DISK`
+/// matching `IOCTL_STORAGE_GET_DEVICE_NUMBER`, then walking up to the removable USB/external devnode).
+fn find_removable_devinst(letter: char) -> Option<u32> {
+    const DIGCF_PRESENT: u32 = 0x0000_0002;
+    const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
+    const CM_DEVCAP_REMOVABLE: u32 = 0x0000_0004;
+    const GUID_DEVINTERFACE_DISK: Guid = Guid {
+        data1: 0x53f5_6307,
+        data2: 0xb6bf,
+        data3: 0x11d0,
+        data4: [0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b],
+    };
+    #[cfg(target_pointer_width = "64")]
+    const DETAIL_CB_SIZE: u32 = 8;
+    #[cfg(target_pointer_width = "32")]
+    const DETAIL_CB_SIZE: u32 = 6;
+
+    let vol_path = wide(&format!("\\\\.\\{letter}:"));
+    let target = storage_device_number_from_wide(&vol_path)?;
+
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVINTERFACE_DISK,
+            std::ptr::null(),
+            0,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if hdev == -1 || hdev == 0 {
+        return None;
+    }
+    struct DevInfoGuard(isize);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+        }
+    }
+    let _guard = DevInfoGuard(hdev);
+
+    let mut disk_devinst = None;
+    let mut index = 0u32;
+    loop {
+        let mut iface = SpDeviceInterfaceData {
+            cb_size: size_of::<SpDeviceInterfaceData>() as u32,
+            interface_class_guid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] },
+            flags: 0,
+            reserved: 0,
+        };
+        let ok = unsafe {
+            SetupDiEnumDeviceInterfaces(hdev, std::ptr::null(), &GUID_DEVINTERFACE_DISK, index, &mut iface)
+        };
+        if ok == 0 {
+            break;
+        }
+        index += 1;
+
+        let mut required = 0u32;
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+                std::ptr::null_mut(),
+            );
+        }
+        if required < 8 || required > 4096 {
+            continue;
+        }
+        let mut buf = vec![0u8; required as usize];
+        buf[..4].copy_from_slice(&DETAIL_CB_SIZE.to_ne_bytes());
+        let mut devinfo = SpDevinfoData {
+            cb_size: size_of::<SpDevinfoData>() as u32,
+            class_guid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] },
+            dev_inst: 0,
+            reserved: 0,
+        };
+        let ok = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &iface,
+                buf.as_mut_ptr() as *mut c_void,
+                required,
+                std::ptr::null_mut(),
+                &mut devinfo,
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let mut path_u16: Vec<u16> = buf[4..]
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        if path_u16.last() != Some(&0) {
+            path_u16.push(0);
+        }
+        if storage_device_number_from_wide(&path_u16) == Some(target) {
+            disk_devinst = Some(devinfo.dev_inst);
+            break;
+        }
+    }
+
+    let mut cur = disk_devinst?;
+    for _ in 0..8 {
+        if devnode_capabilities(cur) & CM_DEVCAP_REMOVABLE != 0 {
+            return Some(cur);
+        }
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, cur, 0) } != 0 || parent == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Safe fallback for built-in card readers whose controller is non-removable: locks the volume
+/// exclusively before dismounting and ejecting media. Never force-dismounts without a lock.
+fn eject_volume_locked(letter: char) -> Result<(), String> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+    const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
+    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+    let path = wide(&format!("\\\\.\\{letter}:"));
+    unsafe {
+        let mut writable = true;
+        let mut h = CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE, 3, std::ptr::null_mut(), 3, 0, 0);
+        if h == -1 || h == 0 {
+            writable = false;
+            h = CreateFileW(path.as_ptr(), GENERIC_READ, 3, std::ptr::null_mut(), 3, 0, 0);
+        }
+        if h == -1 || h == 0 {
+            return Err("Could not access the drive for safe removal.".to_owned());
+        }
+        struct HandleGuard(isize);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+        let _guard = HandleGuard(h);
+
+        if writable {
+            let _ = FlushFileBuffers(h);
+        }
+
+        // Strictly require an exclusive volume lock so no other app's open files can be corrupted.
+        let mut returned = 0u32;
+        let mut locked = false;
+        for attempt in 0..4 {
+            if DeviceIoControl(
+                h,
+                FSCTL_LOCK_VOLUME,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                locked = true;
+                break;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        if !locked {
+            return Err("Drive is in use by another program. Close open files on it and try again.".to_owned());
+        }
+
+        if DeviceIoControl(
+            h,
+            FSCTL_DISMOUNT_VOLUME,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err("Could not dismount the drive safely.".to_owned());
+        }
+
+        let allow_removal: u8 = 0;
+        let _ = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_MEDIA_REMOVAL,
+            &allow_removal as *const u8 as *const c_void,
+            1,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        if DeviceIoControl(
+            h,
+            IOCTL_STORAGE_EJECT_MEDIA,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err("Drive was unmounted, but the hardware could not eject the media.".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Safely ejects a removable drive (USB stick, external USB HDD/SSD, SD card) without corrupting
+/// open files. Uses Windows PnP safe removal (`CM_Request_Device_EjectW`) first, falling back to
+/// strictly locked volume dismount + eject for built-in non-removable card readers.
+pub(super) fn eject_removable(mount_point: &Path) -> Result<(), String> {
+    const CR_SUCCESS: u32 = 0;
+    const CR_REMOVE_VETOED: u32 = 0x0000_0017;
+
+    let letter = drive_root_letter(mount_point)
+        .ok_or_else(|| "Only a drive root (e.g. E:\\) can be ejected.".to_owned())?;
+    let (dtype, _) = check_removable_safety(letter)
+        .map_err(|_| "This drive is not available or cannot be ejected.".to_owned())?;
+
+    if let Some(devinst) = find_removable_devinst(letter) {
+        for attempt in 0..3 {
+            let mut veto_type = 0u32;
+            let mut veto_name = [0u16; 260];
+            let cr = unsafe {
+                CM_Request_Device_EjectW(
+                    devinst,
+                    &mut veto_type,
+                    veto_name.as_mut_ptr(),
+                    veto_name.len() as u32,
+                    0,
+                )
+            };
+            if cr == CR_SUCCESS {
+                return Ok(());
+            }
+            if cr == CR_REMOVE_VETOED {
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                return Err("Drive is in use by another program. Close open files on it and try again.".to_owned());
+            }
+            break;
+        }
+    }
+
+    if dtype == DRIVE_REMOVABLE {
+        return eject_volume_locked(letter);
+    }
+    Err("Could not safely eject this drive. Close open files on it and try again.".to_owned())
 }

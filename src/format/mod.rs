@@ -286,6 +286,17 @@ pub(crate) fn probe_volume(mount_point: &Path) -> Result<VolumeProbe, String> {
     imp::probe_volume(mount_point)
 }
 
+/// Safely ejects a removable drive (`CM_Request_Device_EjectW` / locked volume eject on Windows,
+/// `udisksctl unmount` + `power-off` on Linux). Never force-dismounts when another app holds files.
+/// Blocking: call from a background thread.
+pub(crate) fn eject_removable(mount_point: &Path) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if let Some(res) = mock::eject_mock(mount_point) {
+        return res;
+    }
+    imp::eject_removable(mount_point)
+}
+
 /// Executes a format synchronously on the current thread (used directly when already elevated,
 /// inside the elevated helper on Windows, or via `pkexec` on Linux).
 pub(crate) fn execute_format_direct(

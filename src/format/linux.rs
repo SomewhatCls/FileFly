@@ -408,3 +408,75 @@ pub(super) fn execute_format(
     }
     Ok(new_mount)
 }
+
+/// Lists all currently mounted `/dev/...` partitions belonging to whole-disk `base` (e.g. `sdb`).
+fn mounted_partitions_of(base: &str) -> Vec<String> {
+    let Ok(text) = fs::read_to_string("/proc/self/mounts") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(dev) = parts.next().map(unescape_mount_field) else { continue };
+        if !dev.starts_with("/dev/") {
+            continue;
+        }
+        let canonical = fs::canonicalize(&dev)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(dev);
+        if parent_block_name(&canonical).as_deref() == Some(base) && !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Safely unmounts all partitions of the removable drive hosting `mount_point` and powers it off.
+/// Never force-unmounts or powers off if any partition is still busy.
+pub(super) fn eject_removable(mount_point: &Path) -> Result<(), String> {
+    let (dev, _, _) = check_linux_safety(mount_point)
+        .map_err(|_| "This drive is not available or cannot be ejected.".to_owned())?;
+    let base = parent_block_name(&dev)
+        .ok_or_else(|| "Could not determine the physical device for this drive.".to_owned())?;
+
+    let mut targets = mounted_partitions_of(&base);
+    if !targets.contains(&dev) {
+        targets.insert(0, dev.clone());
+    }
+
+    for part in &targets {
+        let out = Command::new("udisksctl")
+            .args(["unmount", "-b", part, "--no-user-interaction"])
+            .output()
+            .map_err(|e| format!("Could not run udisksctl: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let low = err.to_ascii_lowercase();
+            if low.contains("busy") || low.contains("in use") || low.contains("target is busy") {
+                return Err("Drive is in use by another program. Close open files on it and try again.".to_owned());
+            }
+            let trimmed = err.trim();
+            return Err(if trimmed.is_empty() {
+                "Could not unmount the drive. Close open files on it and try again.".to_owned()
+            } else {
+                trimmed.to_owned()
+            });
+        }
+    }
+
+    // Power off the physical device (flushes write caches & parks USB HDDs).
+    // Built-in SD card readers may not support power-off once unmounted; treat that as success.
+    let whole_disk = format!("/dev/{base}");
+    if let Ok(out) = Command::new("udisksctl")
+        .args(["power-off", "-b", &whole_disk, "--no-user-interaction"])
+        .output()
+    {
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if err.contains("busy") || err.contains("in use") {
+                return Err("Drive is in use by another program. Close open files on it and try again.".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
