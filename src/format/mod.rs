@@ -233,7 +233,8 @@ pub(crate) struct FormatProgress {
 #[derive(Clone, Debug)]
 pub(crate) enum FormatUpdate {
     Progress(FormatProgress),
-    Done,
+    /// Completed successfully; carries the updated mount point if it changed (e.g. Linux remount with new label).
+    Done(Option<PathBuf>),
     Cancelled,
     Failed(String),
 }
@@ -291,11 +292,11 @@ pub(crate) fn execute_format_direct(
     req: &FormatRequest,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(FormatProgress),
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     validate_label(req.fs, &req.label)?;
     #[cfg(debug_assertions)]
     if mock::is_mock_mount(&req.mount_point) {
-        return mock::run_mock_format(req, cancel, on_progress);
+        return mock::run_mock_format(req, cancel, on_progress).map(|()| None);
     }
     imp::execute_format(req, cancel, on_progress)
 }
@@ -325,7 +326,7 @@ pub(crate) fn spawn_format(
                     send(FormatUpdate::Progress(p));
                 });
                 match res {
-                    Ok(()) => send(FormatUpdate::Done),
+                    Ok(()) => send(FormatUpdate::Done(None)),
                     Err(_) if cancel.load(AtomicOrdering::Relaxed) => send(FormatUpdate::Cancelled),
                     Err(e) => send(FormatUpdate::Failed(e)),
                 }
@@ -339,7 +340,7 @@ pub(crate) fn spawn_format(
                         send(FormatUpdate::Progress(p));
                     });
                     match res {
-                        Ok(()) => send(FormatUpdate::Done),
+                        Ok(mp) => send(FormatUpdate::Done(mp)),
                         Err(_) if cancel.load(AtomicOrdering::Relaxed) => send(FormatUpdate::Cancelled),
                         Err(e) => send(FormatUpdate::Failed(e)),
                     }
@@ -352,7 +353,7 @@ pub(crate) fn spawn_format(
                         send(FormatUpdate::Progress(p));
                     });
                     match res {
-                        Ok(()) => send(FormatUpdate::Done),
+                        Ok(()) => send(FormatUpdate::Done(None)),
                         Err(_) if cancel.load(AtomicOrdering::Relaxed) => send(FormatUpdate::Cancelled),
                         Err(e) => send(FormatUpdate::Failed(e)),
                     }
@@ -365,7 +366,7 @@ pub(crate) fn spawn_format(
                     send(FormatUpdate::Progress(p));
                 });
                 match res {
-                    Ok(()) => send(FormatUpdate::Done),
+                    Ok(mp) => send(FormatUpdate::Done(mp)),
                     Err(_) if cancel.load(AtomicOrdering::Relaxed) => send(FormatUpdate::Cancelled),
                     Err(e) => send(FormatUpdate::Failed(e)),
                 }

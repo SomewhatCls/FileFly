@@ -694,12 +694,15 @@ impl Explorer {
                         *progress = p.clone();
                     }
                 }
-                FormatUpdate::Done => {
+                FormatUpdate::Done(new_mount) => {
                     let elapsed = match &d.phase {
                         FormatPhase::Running { started, .. } => started.elapsed(),
                         _ => Duration::ZERO,
                     };
                     d.phase = FormatPhase::Done { elapsed };
+                    if let Some(mp) = new_mount {
+                        d.mount_point = mp.clone();
+                    }
                     let mp = d.mount_point.display().to_string();
                     let trimmed = d.label.trim();
                     d.drive_title = if trimmed.is_empty() {

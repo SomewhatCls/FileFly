@@ -135,7 +135,7 @@ fn execute(op: AdminOp) -> Result<(), String> {
             });
             done.store(true, AtomicOrdering::Relaxed);
             let _ = watcher.join();
-            res
+            res.map(|_| ())
         }
     }
 }
@@ -313,9 +313,34 @@ mod imp {
         icon_or_monitor: isize,
         process: isize,
     }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+
+    /// Initializes STA COM for `ShellExecuteExW` on worker threads and balances it on drop.
+    struct ComGuard(bool);
+    impl ComGuard {
+        fn init_sta() -> Self {
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+            let hr = unsafe {
+                CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            Self(hr >= 0)
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -377,6 +402,7 @@ mod imp {
 
     /// `ShellExecuteEx` with the `runas` verb. With `wait`, returns the exit code of the process.
     pub fn shell_runas(file: &Path, params: &str, dir: Option<&Path>, wait: bool) -> Result<Option<u32>, String> {
+        let _com = ComGuard::init_sta();
         const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
         const SW_HIDE: i32 = 0;
         const SW_SHOWNORMAL: i32 = 1;
@@ -426,6 +452,7 @@ mod imp {
         dir: Option<&Path>,
         mut on_tick: impl FnMut(),
     ) -> Result<u32, String> {
+        let _com = ComGuard::init_sta();
         const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
         const SW_HIDE: i32 = 0;
         const WAIT_TIMEOUT: u32 = 0x0000_0102;

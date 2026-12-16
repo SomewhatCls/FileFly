@@ -224,11 +224,26 @@ pub(super) fn probe_volume(mount_point: &Path) -> Result<VolumeProbe, String> {
     })
 }
 
+/// Finds the current mount point for a canonical block device (e.g. `/dev/sdb1`) in `/proc/self/mounts`.
+fn find_device_mount(canonical_dev: &str) -> Option<PathBuf> {
+    let target = Path::new(canonical_dev);
+    let text = fs::read_to_string("/proc/self/mounts").ok()?;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let dev = unescape_mount_field(parts.next()?);
+        let mnt = unescape_mount_field(parts.next()?);
+        if dev == canonical_dev || fs::canonicalize(&dev).ok().as_deref() == Some(target) {
+            return Some(PathBuf::from(mnt));
+        }
+    }
+    None
+}
+
 pub(super) fn execute_format(
     req: &FormatRequest,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(FormatProgress),
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let (dev, _, _) = check_linux_safety(&req.mount_point)?;
     if is_device_ro(&dev) {
         return Err("Drive is write-protected.".to_owned());
@@ -382,5 +397,14 @@ pub(super) fn execute_format(
     let _ = Command::new("udisksctl")
         .args(["mount", "-b", &dev, "--no-user-interaction"])
         .status();
-    Ok(())
+    // Resolve the new mount point (udisksctl mounts under the new volume label if changed).
+    let mut new_mount = None;
+    for _ in 0..10 {
+        if let Some(mp) = find_device_mount(&dev) {
+            new_mount = Some(mp);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(new_mount)
 }

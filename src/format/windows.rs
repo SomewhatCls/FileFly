@@ -42,7 +42,7 @@ unsafe extern "system" {
     ) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn GetLastError() -> u32;
-    fn LoadLibraryW(name: *const u16) -> isize;
+    fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
     fn GetProcAddress(module: isize, proc_name: *const u8) -> *const c_void;
     fn FreeLibrary(module: isize) -> i32;
 }
@@ -485,7 +485,7 @@ pub(super) fn execute_format(
     req: &FormatRequest,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(FormatProgress),
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let letter = drive_root_letter(&req.mount_point)
         .ok_or_else(|| "Only a drive root (e.g. E:\\) can be formatted.".to_owned())?;
     let (dtype, _) = check_removable_safety(letter)?;
@@ -506,10 +506,15 @@ pub(super) fn execute_format(
     if req.expected_capacity > 0 {
         let root_w = wide(&root);
         let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        if unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) } != 0
-            && total != req.expected_capacity
-        {
-            return Err("Drive capacity changed before formatting started. Reopen Format and try again.".to_owned());
+        let current_cap = if unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) } != 0 {
+            Some(total)
+        } else {
+            raw_partition_length(letter)
+        };
+        if let Some(cap) = current_cap {
+            if cap != req.expected_capacity {
+                return Err("Drive capacity changed before formatting started. Reopen Format and try again.".to_owned());
+            }
         }
     }
 
@@ -528,8 +533,9 @@ pub(super) fn execute_format(
         callback: unsafe extern "system" fn(u32, u32, *const c_void) -> u8,
     );
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     let dll_name = wide("fmifs.dll");
-    let hmod = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    let hmod = unsafe { LoadLibraryExW(dll_name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if hmod == 0 {
         return Err("Could not load Windows formatting library (fmifs.dll).".to_owned());
     }
@@ -587,7 +593,7 @@ pub(super) fn execute_format(
         if req.fs == FormatFs::Ntfs && req.ntfs_compression {
             enable_ntfs_compression(&root)?;
         }
-        return Ok(());
+        return Ok(None);
     }
     Err(ctx
         .error
