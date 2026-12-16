@@ -105,7 +105,7 @@ pub(crate) fn tool_window_builder(
     m: &Metrics,
     spec: &ToolWindow,
 ) -> egui::ViewportBuilder {
-    let win_w = spec.width + m.pad * 4.0;
+    let win_w = spec.width + m.pad * 3.0;
     let win_title = tool_window_title(spec.caption);
     // Same look as the main window: no native frame, transparent so the backdrop shows, with our own
     // caption buttons.
@@ -142,17 +142,17 @@ pub(crate) fn render_tool_window(
     content: impl FnOnce(&mut Ui),
 ) -> bool {
     let (backdrop_key, height_key) = state_keys(spec.key);
-    let win_w = spec.width + m.pad * 4.0;
+    let win_w = spec.width + m.pad * 3.0;
     let bar_h = (m.accessibility_scale * 32.0).round();
     let win_title = tool_window_title(spec.caption);
-    let pad = (m.pad * 2.0) as i8;
+    let pad = (m.pad * 1.5).round() as i8;
     let frame = egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin {
         left: pad,
         right: pad,
         top: (bar_h + m.pad) as i8,
         bottom: pad,
     });
-    let max_content_h = (spec.max_height - bar_h - m.pad * 3.0).max(m.accessibility_scale * 120.0);
+    let max_content_h = (spec.max_height - bar_h - m.pad * 2.5).max(m.accessibility_scale * 120.0);
 
     // Keep the native title in sync when the caption changes (e.g. "Copying" -> "2 operations").
     let title_key = title_id(spec.key);
@@ -199,14 +199,24 @@ pub(crate) fn render_tool_window(
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
     }
 
+    let chrome = (bar_h + m.pad) as i8 as f32 + pad as f32;
+    let last = ui.ctx().data(|d| d.get_temp::<f32>(height_key)).unwrap_or(0.0);
+    let needs_scroll = last >= spec.max_height - 0.5;
+
     let mut content = Some(content);
     let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
         ui.set_width(spec.width);
         // `CentralPanel` stretches to fill the window, so the content height comes from the scroll
-        // area (otherwise the window could only ever grow).
+        // area (otherwise the window could only ever grow). Hide the scrollbar unless content
+        // actually exceeds `max_height` so sub-pixel rounding never shows a dead scrollbar.
         let scroll = egui::ScrollArea::vertical()
             .max_height(max_content_h)
             .auto_shrink([false, true])
+            .scroll_bar_visibility(if needs_scroll {
+                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+            } else {
+                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+            })
             .show(ui, |ui| {
                 ui.set_width(spec.width);
                 if let Some(content) = content.take() {
@@ -215,10 +225,8 @@ pub(crate) fn render_tool_window(
             });
         scroll.content_size.y
     });
-    // Fit the window to its content.
-    let chrome = (bar_h + m.pad) as i8 as f32 + pad as f32;
-    let need = (panel.inner + chrome).min(spec.max_height);
-    let last = ui.ctx().data(|d| d.get_temp::<f32>(height_key)).unwrap_or(0.0);
+    // Fit the window to its content (ceil so sub-pixel rounding never clips the bottom edge).
+    let need = (panel.inner + chrome).ceil().min(spec.max_height);
     // A minimized window ignores resize commands, so wait: remembering the height as applied
     // now would mean it is never sent once the window is restored.
     let minimized = ui.ctx().input(|i| i.viewport().minimized).unwrap_or(false);

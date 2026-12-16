@@ -25,6 +25,13 @@ pub(crate) enum AdminOp {
     NewFile { path: PathBuf },
     /// `(source, destination, replace an existing destination)`
     Paste { items: Vec<(PathBuf, PathBuf, bool)>, cut: bool },
+    /// Format a removable drive (Windows elevated helper with live progress/cancel IPC).
+    #[cfg(windows)]
+    FormatDrive {
+        req: FormatRequest,
+        progress_file: PathBuf,
+        cancel_file: PathBuf,
+    },
 }
 
 /// What the "Try as administrator" button of an error does.
@@ -104,6 +111,32 @@ fn execute(op: AdminOp) -> Result<(), String> {
             }
             Ok(())
         }
+        #[cfg(windows)]
+        AdminOp::FormatDrive { req, progress_file, cancel_file } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let (c2, d2, cf2) = (Arc::clone(&cancel), Arc::clone(&done), cancel_file.clone());
+            let watcher = std::thread::spawn(move || {
+                while !d2.load(AtomicOrdering::Relaxed) {
+                    if cf2.exists() {
+                        c2.store(true, AtomicOrdering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let res = execute_format_direct(&req, &cancel, &mut |p| {
+                if cancel_file.exists() {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+                if let Ok(json) = serde_json::to_string(&p) {
+                    let _ = fs::write(&progress_file, json);
+                }
+            });
+            done.store(true, AtomicOrdering::Relaxed);
+            let _ = watcher.join();
+            res.map(|_| ())
+        }
     }
 }
 
@@ -158,6 +191,61 @@ pub(crate) fn run_elevated(op: &AdminOp) -> Result<String, String> {
             .strip_prefix("ERR:")
             .map(str::to_owned)
             .unwrap_or_else(|| "The administrator operation did not complete.".to_owned())),
+    }
+}
+
+/// Runs a removable-drive format in the elevated helper while streaming live progress and forwarding
+/// cancellation requests. Call from a worker thread (the UAC prompt and format block).
+#[cfg(windows)]
+pub(crate) fn run_format_elevated(
+    req: &FormatRequest,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(FormatProgress),
+) -> Result<(), String> {
+    let stamp = format!("{}-{}", std::process::id(), now_ms());
+    let temp = std::env::temp_dir();
+    let result_file = temp.join(format!("filefly-fmt-res-{stamp}.txt"));
+    let progress_file = temp.join(format!("filefly-fmt-prog-{stamp}.json"));
+    let cancel_file = temp.join(format!("filefly-fmt-cancel-{stamp}.flag"));
+
+    let op = AdminOp::FormatDrive {
+        req: req.clone(),
+        progress_file: progress_file.clone(),
+        cancel_file: cancel_file.clone(),
+    };
+    let json = serde_json::to_string(&op).map_err(|e| format!("Could not prepare format request: {e}"))?;
+    let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
+    let exe = self_exe()?;
+    let params = format!("--admin-op {hex} \"{}\"", result_file.display());
+
+    let mut last_raw = String::new();
+    let mut cancel_sent = false;
+    let code = imp::shell_runas_polling(&exe, &params, None, || {
+        if !cancel_sent && cancel.load(AtomicOrdering::Relaxed) {
+            let _ = fs::write(&cancel_file, b"1");
+            cancel_sent = true;
+        }
+        if let Ok(raw) = fs::read_to_string(&progress_file) {
+            if !raw.is_empty() && raw != last_raw {
+                if let Ok(p) = serde_json::from_str::<FormatProgress>(&raw) {
+                    last_raw = raw;
+                    on_progress(p);
+                }
+            }
+        }
+    });
+
+    let text = fs::read_to_string(&result_file).unwrap_or_default();
+    let _ = fs::remove_file(&result_file);
+    let _ = fs::remove_file(&progress_file);
+    let _ = fs::remove_file(&cancel_file);
+
+    match code? {
+        0 => Ok(()),
+        _ => Err(text
+            .strip_prefix("ERR:")
+            .map(str::to_owned)
+            .unwrap_or_else(|| "The format operation did not complete.".to_owned())),
     }
 }
 
@@ -225,9 +313,34 @@ mod imp {
         icon_or_monitor: isize,
         process: isize,
     }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+
+    /// Initializes STA COM for `ShellExecuteExW` on worker threads and balances it on drop.
+    struct ComGuard(bool);
+    impl ComGuard {
+        fn init_sta() -> Self {
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+            let hr = unsafe {
+                CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            Self(hr >= 0)
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -289,6 +402,7 @@ mod imp {
 
     /// `ShellExecuteEx` with the `runas` verb. With `wait`, returns the exit code of the process.
     pub fn shell_runas(file: &Path, params: &str, dir: Option<&Path>, wait: bool) -> Result<Option<u32>, String> {
+        let _com = ComGuard::init_sta();
         const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
         const SW_HIDE: i32 = 0;
         const SW_SHOWNORMAL: i32 = 1;
@@ -329,6 +443,59 @@ mod imp {
             CloseHandle(info.process);
         }
         Ok(Some(code))
+    }
+
+    /// Like `shell_runas(..., true)`, but wakes every 120 ms to run `on_tick` while waiting.
+    pub fn shell_runas_polling(
+        file: &Path,
+        params: &str,
+        dir: Option<&Path>,
+        mut on_tick: impl FnMut(),
+    ) -> Result<u32, String> {
+        let _com = ComGuard::init_sta();
+        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+        const SW_HIDE: i32 = 0;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        let verb = wide("runas");
+        let file_w = wide(file);
+        let params_w = wide(params);
+        let dir_w = dir.map(wide);
+        let mut info = ShellExecuteInfo {
+            cb_size: size_of::<ShellExecuteInfo>() as u32,
+            mask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: 0,
+            verb: verb.as_ptr(),
+            file: file_w.as_ptr(),
+            params: if params.is_empty() { std::ptr::null() } else { params_w.as_ptr() },
+            dir: dir_w.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            show: SW_HIDE,
+            inst_app: 0,
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            hkey_class: 0,
+            hot_key: 0,
+            icon_or_monitor: 0,
+            process: 0,
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(match unsafe { GetLastError() } {
+                1223 => "Administrator permission was not granted.".to_owned(),
+                c => format!("Could not start as administrator (error {c})."),
+            });
+        }
+        if info.process == 0 {
+            return Err("Could not monitor the elevated format process.".to_owned());
+        }
+        let mut code = 1u32;
+        unsafe {
+            while WaitForSingleObject(info.process, 120) == WAIT_TIMEOUT {
+                on_tick();
+            }
+            on_tick();
+            GetExitCodeProcess(info.process, &mut code);
+            CloseHandle(info.process);
+        }
+        Ok(code)
     }
 }
 

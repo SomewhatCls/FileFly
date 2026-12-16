@@ -16,6 +16,7 @@ mod default_app;
 mod drag_drop;
 mod drives;
 mod elevate;
+mod format;
 mod fsops;
 mod icons;
 mod indexer;

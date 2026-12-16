@@ -45,6 +45,7 @@ pub(crate) use crate::backdrop_blur::*;
 pub(crate) use crate::data::*;
 pub(crate) use crate::drag_drop::*;
 pub(crate) use crate::elevate::*;
+pub(crate) use crate::format::*;
 // Global re-exports of the helper modules.
 pub(crate) use crate::fsops::*;
 pub(crate) use crate::git::*;

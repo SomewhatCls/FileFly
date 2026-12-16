@@ -66,11 +66,15 @@ fn eviction_victim(groups: &[Group], shown: &[PathBuf]) -> Option<usize> {
         .min_by_key(|&i| groups[i].used)
 }
 
+enum WatchCmd {
+    Watch(Vec<PathBuf>),
+    UnwatchUnder(PathBuf, mpsc::SyncSender<()>),
+}
+
 pub struct DirWatcher {
     /// Folders to watch go to a background thread: on Linux, a recursive watch means one
     /// `inotify_add_watch` per sub-folder, which can take seconds and must not block the UI.
-    /// Each message is the complete set of folders the windows show.
-    tx: mpsc::Sender<Vec<PathBuf>>,
+    tx: mpsc::Sender<WatchCmd>,
     pending: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
@@ -152,19 +156,35 @@ impl DirWatcher {
         })
             .ok()?;
         let mut inner = Inner { watcher, groups: Vec::new(), current: None, shown: Vec::new(), sink };
-        let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+        let (tx, rx) = mpsc::channel::<WatchCmd>();
         std::thread::Builder::new()
             .name("dir-watch".into())
             .spawn(move || {
                 lower_priority();
-                // Only the newest request matters: quick navigation must not queue up several walks.
-                while let Ok(mut dirs) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        dirs = newer;
-                    }
-                    inner.shown = dirs.clone();
-                    for dir in &dirs {
-                        inner.watch(dir);
+                // Only the newest Watch request matters: quick navigation must not queue up several walks.
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WatchCmd::UnwatchUnder(root, ack) => {
+                            inner.unwatch_under(&root);
+                            let _ = ack.try_send(());
+                        }
+                        WatchCmd::Watch(mut dirs) => {
+                            let mut unwatch_roots = Vec::new();
+                            while let Ok(newer) = rx.try_recv() {
+                                match newer {
+                                    WatchCmd::Watch(d) => dirs = d,
+                                    WatchCmd::UnwatchUnder(r, ack) => unwatch_roots.push((r, ack)),
+                                }
+                            }
+                            for (r, ack) in unwatch_roots {
+                                inner.unwatch_under(&r);
+                                let _ = ack.try_send(());
+                            }
+                            inner.shown = dirs.clone();
+                            for dir in &dirs {
+                                inner.watch(dir);
+                            }
+                        }
                     }
                 }
             })
@@ -184,11 +204,38 @@ impl DirWatcher {
     /// changed last. Returns immediately; the watches are set up in the background. Each call refreshes the
     /// watches of all of them, so a folder one window keeps showing is not the least recently used one.
     pub fn watch(&self, dirs: Vec<PathBuf>) {
-        let _ = self.tx.send(dirs);
+        let _ = self.tx.send(WatchCmd::Watch(dirs));
+    }
+
+    /// Immediately drops every watch (including cached LRU watches) on or under `root` and waits
+    /// briefly for the watcher thread to release OS directory handles before locking/unmounting.
+    pub fn unwatch_under(&self, root: PathBuf) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(WatchCmd::UnwatchUnder(root, ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_millis(500));
+        }
     }
 }
 
 impl Inner {
+    fn unwatch_under(&mut self, root: &Path) {
+        self.shown.retain(|p| !crate::format::path_on_drive(p, root));
+        if self.current.as_deref().is_some_and(|p| crate::format::path_on_drive(p, root)) {
+            self.current = None;
+        }
+        let mut i = 0;
+        while i < self.groups.len() {
+            let touches = crate::format::path_on_drive(&self.groups[i].anchor, root)
+                || self.groups[i].watches.iter().any(|(p, _)| crate::format::path_on_drive(p, root));
+            if touches {
+                let old = self.groups.remove(i);
+                self.drop_group(&old, true);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn watch(&mut self, dir: &Path) {
         if self.current.as_deref() == Some(dir) {
             return;
