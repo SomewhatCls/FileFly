@@ -644,7 +644,7 @@ impl Explorer {
     }
 
     /// True if any active background file operation is touching `mount_point`.
-    fn ops_touch_drive(&self, mount_point: &Path) -> bool {
+    pub(crate) fn ops_touch_drive(&self, mount_point: &Path) -> bool {
         self.core
             .ops
             .iter()
@@ -653,7 +653,7 @@ impl Explorer {
 
     /// Moves any FileFly tabs currently viewing `mount_point` back to Home and detaches `DirWatcher`
     /// so FileFly itself never blocks Windows/Linux from locking or unmounting the drive.
-    fn release_handles_on_drive(&mut self, mount_point: &Path) {
+    pub(crate) fn release_handles_on_drive(&mut self, mount_point: &Path) {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         for wi in 0..self.windows.len() {
             let has_match = self.windows[wi]

@@ -98,6 +98,8 @@ pub(crate) enum AppMsg {
     /// A .lnk file was resolved (see `shortcut.rs`).
     ShortcutTarget { tab: u64, result: Result<PathBuf, String> },
     QuickKind { path: PathBuf, is_dir: Option<bool> },
+    /// Safe removable drive ejection finished.
+    RemovableEjected { tab: u64, title: String, result: Result<(), String> },
 }
 
 #[derive(Clone)]
@@ -176,6 +178,8 @@ pub(crate) enum Action {
     ApplyUpdate,
     /// Context menu on a .lnk file: open the folder its target lives in and select the target.
     OpenShortcutLocation(PathBuf),
+    /// Safely eject a removable drive (flush caches, unmount, power off / PnP eject).
+    EjectRemovable(PathBuf),
 }
 
 /// Why a folder could not be opened.
@@ -197,7 +201,8 @@ impl AppMsg {
             | AppMsg::ArchiveReady { tab, .. }
             | AppMsg::Made { tab, .. }
             | AppMsg::ExtractStaged { tab, .. }
-            | AppMsg::ShortcutTarget { tab, .. } => Some(*tab),
+            | AppMsg::ShortcutTarget { tab, .. }
+            | AppMsg::RemovableEjected { tab, .. } => Some(*tab),
             _ => None,
         }
     }

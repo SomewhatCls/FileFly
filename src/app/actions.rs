@@ -634,6 +634,53 @@ impl Explorer {
             }
             Action::CheckForUpdate => self.check_for_update(false),
             Action::ApplyUpdate => self.apply_update(),
+            Action::EjectRemovable(mount) => {
+                if self
+                    .core
+                    .format
+                    .as_ref()
+                    .is_some_and(|d| d.is_running() && same_path(&d.mount_point, &mount))
+                {
+                    self.win.tabs[ti].error("A format is in progress on this drive.");
+                    return;
+                }
+                if self.ops_touch_drive(&mount) {
+                    self.win.tabs[ti].error("A file operation is using this drive.");
+                    return;
+                }
+                let title = self
+                    .core
+                    .drives
+                    .iter()
+                    .find(|d| same_path(&d.mount_point, &mount))
+                    .map(|d| {
+                        let mp = d.mount_point.display().to_string();
+                        if d.name.is_empty() {
+                            mp
+                        } else {
+                            format!("{} ({})", d.name, mp.trim_end_matches(['\\', '/']))
+                        }
+                    })
+                    .unwrap_or_else(|| mount.display().to_string());
+                self.release_handles_on_drive(&mount);
+                let id = self.win.tabs[ti].id;
+                let (tx, ui, ctl) = (
+                    self.core.msg_tx.clone(),
+                    self.core.waker.clone(),
+                    self.core.drive_ctl.clone(),
+                );
+                if let Err(e) = std::thread::Builder::new()
+                    .name("eject-drive".into())
+                    .spawn(move || {
+                        let result = eject_removable(&mount);
+                        ctl.poke();
+                        let _ = tx.send(AppMsg::RemovableEjected { tab: id, title, result });
+                        ui.wake();
+                    })
+                {
+                    self.win.tabs[ti].error(format!("Could not start eject: {e}"));
+                }
+            }
         }
     }
 }

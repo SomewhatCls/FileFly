@@ -285,6 +285,14 @@ impl Explorer {
                 AppMsg::PropsMeta { id, meta } => self.props_meta_arrived(id, meta),
                 AppMsg::FormatProbed { id, result } => self.format_probe_arrived(id, result),
                 AppMsg::FormatUpdate { id, update } => self.format_update_arrived(id, update),
+                AppMsg::RemovableEjected { tab, title, result } => {
+                    if let Some(ti) = self.win.tabs.iter().position(|t| t.id == tab) {
+                        match result {
+                            Ok(()) => self.win.tabs[ti].notify(Notice::info(format!("Safe to remove {title}."))),
+                            Err(msg) => self.win.tabs[ti].error(msg),
+                        }
+                    }
+                }
                 AppMsg::UpdateChecked { announce, result } => self.update_checked(announce, result),
                 #[cfg(any(feature = "github-updater", all(windows, feature = "msstore-updater")))]
                 AppMsg::UpdatePrepared => self.update_prepared(),

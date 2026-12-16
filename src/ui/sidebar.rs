@@ -700,7 +700,10 @@ impl Explorer {
                                                     actions.push(Action::NewWindow(Some(mp.clone()), None));
                                                 }
                                                 ui.separator();
-                                                if menu_item(ui, &m, &pal, None, "Format…", None, true) {
+                                                if menu_item(ui, &m, &pal, Some("eject"), "Eject", None, true) {
+                                                    actions.push(Action::EjectRemovable(mp.clone()));
+                                                }
+                                                if menu_item(ui, &m, &pal, Some("format"), "Format…", None, true) {
                                                     actions.push(Action::FormatDrive(mp.clone(), context_menu_pos(ui)));
                                                 }
                                             });
