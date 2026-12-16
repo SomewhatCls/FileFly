@@ -3,7 +3,7 @@
 ; Non-commercial use only
 
 #define MyAppName "FileFly"
-#define MyAppVersion "2026.12.3"
+#define MyAppVersion "2026.12.16"
 #define MyAppExeName "FileFly.exe"
 
 [Setup]
