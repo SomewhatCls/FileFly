@@ -91,11 +91,11 @@ fn kind_text(path: &Path, meta: &PropsMeta) -> String {
 
 /// One "label   value" line inside a card. The value is selectable and wraps.
 fn info_row(ui: &mut Ui, m: &Metrics, pal: &Palette, key: &str, add_value: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().inner_margin(Margin::symmetric((m.pad * 1.6) as i8, (m.pad * 0.8) as i8)).show(ui, |ui| {
+    egui::Frame::new().inner_margin(Margin::symmetric((m.pad * 1.2) as i8, (m.pad * 0.75) as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(m.accessibility_scale * 92.0, m.font * 1.3),
+                vec2(m.accessibility_scale * 82.0, m.font * 1.3),
                 Layout::left_to_right(Align::Min),
                 |ui| {
                     ui.label(RichText::new(key).color(pal.text_secondary));
@@ -366,7 +366,7 @@ impl Explorer {
         let spec = ToolWindow {
             key: &key,
             caption: &caption,
-            width: m.accessibility_scale * 460.0,
+            width: m.accessibility_scale * 360.0,
             max_height: m.accessibility_scale * 760.0,
             transparency: self.win.backdrop_transparency.unwrap_or(TransparencyEffect::None),
             custom_frame: self.core.settings.custom_frame,

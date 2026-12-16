@@ -110,6 +110,7 @@ impl Explorer {
             ix.save_if_dirty(true);
         }
         self.stop_ops_for_exit();
+        self.cancel_format_for_exit();
         remove_archive_cache(); // unpacked zips are temporary
         finish_journal(); // (keeps its entries if a copy was still running)
     }

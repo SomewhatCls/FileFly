@@ -14,6 +14,10 @@ pub(crate) enum AppMsg {
     Stats(u64, FolderStats),
     /// The Properties window looked at its item on disk again (`id` is `Props::id`).
     PropsMeta { id: u64, meta: PropsMeta },
+    /// Pre-flight volume probe finished for the Format dialog (`id` is `FormatDialog::id`).
+    FormatProbed { id: u64, result: Result<VolumeProbe, String> },
+    /// Progress or completion event from a running removable-drive format.
+    FormatUpdate { id: u64, update: FormatUpdate },
     /// A failed job could be retried as administrator; `msg` is the error text it reports.
     AdminOffer { msg: String, retry: AdminRetry },
     Trash {
@@ -97,6 +101,8 @@ pub(crate) enum AppMsg {
     /// A .lnk file was resolved (see `shortcut.rs`).
     ShortcutTarget { tab: u64, result: Result<PathBuf, String> },
     QuickKind { path: PathBuf, is_dir: Option<bool> },
+    /// Safe removable drive ejection finished.
+    RemovableEjected { tab: u64, title: String, result: Result<(), String> },
 }
 
 #[derive(Clone)]
@@ -148,6 +154,8 @@ pub(crate) enum Action {
     NewFolder,
     NewFile,
     Properties(PathBuf, Option<egui::Pos2>),
+    /// Right-click "Format…" on a removable drive in the sidebar.
+    FormatDrive(PathBuf, Option<egui::Pos2>),
     OpenContaining(PathBuf),
     PeaOpen(PathBuf),
     PeaAdd(PathBuf),
@@ -173,6 +181,8 @@ pub(crate) enum Action {
     ApplyUpdate,
     /// Context menu on a .lnk file: open the folder its target lives in and select the target.
     OpenShortcutLocation(PathBuf),
+    /// Safely eject a removable drive (flush caches, unmount, power off / PnP eject).
+    EjectRemovable(PathBuf),
 }
 
 /// Why a folder could not be opened.
@@ -194,7 +204,8 @@ impl AppMsg {
             | AppMsg::ArchiveReady { tab, .. }
             | AppMsg::Made { tab, .. }
             | AppMsg::ExtractStaged { tab, .. }
-            | AppMsg::ShortcutTarget { tab, .. } => Some(*tab),
+            | AppMsg::ShortcutTarget { tab, .. }
+            | AppMsg::RemovableEjected { tab, .. } => Some(*tab),
             _ => None,
         }
     }
