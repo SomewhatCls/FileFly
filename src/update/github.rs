@@ -543,6 +543,7 @@ fn spawn_mock_patch(mode: MockMode, tx: Sender<AppMsg>, ui: Waker) {
     });
 }
 
+#[cfg(target_os = "windows")]
 fn sanitize_filename(name: &str) -> String {
     let base = Path::new(name)
         .file_name()
