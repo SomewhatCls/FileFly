@@ -181,7 +181,7 @@ impl eframe::App for Host {
     /// ask for one paint pass whenever the host has work that spawns or updates windows.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let ex = self.ex.lock().unwrap_or_else(|e| e.into_inner());
-        if ex.needs_host_frame() {
+        if ex.needs_host_frame(ctx) {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         } else if let Some(delay) = ex.next_ops_window_wake() {

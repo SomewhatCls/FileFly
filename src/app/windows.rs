@@ -216,6 +216,9 @@ impl Explorer {
             self.quit();
         }
         let removed = self.windows.remove(i);
+        if let Some(n) = &removed.native {
+            hide_window(n);
+        }
         for tab in removed.tabs {
             if let Some(op_id) = tab.archive_open_op {
                 if let Some(op) = self.core.ops.iter_mut().find(|o| o.id == op_id) {
@@ -398,15 +401,27 @@ impl Explorer {
         }
     }
 
+    /// Whether viewport `vid` has a pending OS close request (`ViewportEvent::Close`) in the
+    /// root context's latest `RawInput::viewports` snapshot. eframe skips deferred callbacks for
+    /// minimized windows, so checking here catches taskbar closes without waiting for restore.
+    pub(crate) fn viewport_close_requested(ctx: &egui::Context, vid: egui::ViewportId) -> bool {
+        ctx.input(|i| i.raw.viewports.get(&vid).is_some_and(|v| v.close_requested()))
+    }
+
     /// Whether the hidden root host needs a full `ui` pass even when it and every window are hidden or
     /// minimized: an incoming peer handover, queued cross-window work, a pending refresh, a window not yet
-    /// declared to eframe, or the deferred `file-ops` window needing to open or close.
-    pub(crate) fn needs_host_frame(&self) -> bool {
+    /// declared to eframe, a minimized window whose OS close was requested (e.g. from the taskbar), or a
+    /// deferred tool window needing to open or close.
+    pub(crate) fn needs_host_frame(&self, ctx: &egui::Context) -> bool {
         self.core.peers.has_inbox()
             || !self.pending.is_empty()
             || self.refresh_pending
-            || self.windows.iter().any(|w| !w.declared)
+            || self
+                .windows
+                .iter()
+                .any(|w| !w.declared || Self::viewport_close_requested(ctx, w.vid))
             || self.ops_window_needs_sync()
+            || self.format_window_needs_sync()
     }
 
     /// One host frame: shared bookkeeping, then every window is declared. Called by the host app
@@ -418,6 +433,18 @@ impl Explorer {
         self.pump_core();
         icons_pump(ctx);
         sync_fonts(ctx);
+
+        // Minimized deferred viewports do not run their own UI callback in eframe, so a taskbar
+        // close request (`ViewportEvent::Close`) would otherwise wait until the window is restored.
+        let closing: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|w| Self::viewport_close_requested(ctx, w.vid))
+            .map(|w| w.serial)
+            .collect();
+        for serial in closing {
+            self.close_window(serial);
+        }
 
         if std::mem::take(&mut self.refresh_pending) {
             for w in &mut self.windows {
@@ -777,6 +804,26 @@ mod tests {
         DRAWING.with(|d| d.set(0));
         assert_ne!(a, b);
         assert_eq!(a, { DRAWING.with(|d| d.set(1)); let x = win_id("saved_session"); DRAWING.with(|d| d.set(0)); x });
+    }
+
+    #[test]
+    fn minimized_child_close_request_is_visible_from_root_logic_pass() {
+        let ctx = egui::Context::default();
+        let child = egui::ViewportId::from_hash_of(("window", 42u64));
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(
+            child,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut seen = false;
+        let _ = ctx.run_logic(&raw, |ctx| {
+            seen = Explorer::viewport_close_requested(ctx, child);
+        });
+        assert!(seen, "root logic pass must see ViewportEvent::Close on a minimized child viewport");
     }
 }
 
