@@ -200,6 +200,9 @@ pub(crate) struct Explorer {
     /// A setting that needs the windows to start over was changed (see `refresh_windows`); handled at the start of
     /// the next host frame.
     pub(crate) refresh_pending: bool,
+    /// Set by `Host::logic` when `ViewportId::ROOT` received a close request while minimized and other
+    /// windows remain open (so `host_frame` promotes the next window into `ROOT` on the wake pass).
+    pub(crate) root_close_pending: bool,
     /// Cached `ViewportBuilder` while the deferred `file-ops` tool window is declared in `host_frame`.
     pub(crate) ops_builder: Option<egui::ViewportBuilder>,
     /// Cached `ViewportBuilder` while the deferred `format-drive` tool window is declared in `host_frame`.
@@ -439,13 +442,16 @@ impl Explorer {
             paste_reg: PasteRegistry::default(),
             trash_gen: trash_bin::change_gen(),
         };
-        let first = Window::new(
+        let mut first = Window::new(
             1,
             Tab::new(1, start),
             &core.settings,
             egui::Context::default(),
             window_builder(&core.settings, pos, icon.clone(), true, 1),
         );
+        // The first window IS `ViewportId::ROOT` (never a hidden root window, never two roots).
+        first.vid = egui::ViewportId::ROOT;
+        first.declared = true;
         let placeholder = Window::placeholder(&core.settings);
         let mut app = Self {
             core,
@@ -460,6 +466,7 @@ impl Explorer {
             blur: None,
             gl: None,
             refresh_pending: false,
+            root_close_pending: false,
             ops_builder: None,
             format_builder: None,
         };

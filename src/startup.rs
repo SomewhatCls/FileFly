@@ -125,37 +125,26 @@ pub(crate) fn run() -> eframe::Result<()> {
         height,
     });
 
-    let host = host_options(icon.clone());
-    let explorer = Explorer::new(open_dir, pos, icon);
+    let explorer = Explorer::new(open_dir, pos, icon.clone());
+    let host = host_options(&explorer.core.settings, pos, icon);
     eframe::run_native(
         "FileFly",
         host,
         Box::new(move |cc| {
             let mut ex = explorer;
             ex.attach(cc);
-            Ok(Box::new(Host { ex: Arc::new(std::sync::Mutex::new(ex)), frames: 0 }))
+            Ok(Box::new(Host { ex: Arc::new(std::sync::Mutex::new(ex)) }))
         }),
     )
 }
 
-/// The root OS window is only a host for egui: hidden, off the taskbar, never shown. Every real window is a
-/// viewport of it (see `app/windows.rs`), so closing any of them can never end the app by itself.
-///
-/// `with_transparent(true)` is required even though this window is never seen: eframe derives the one GL
-/// config shared by all windows from the root's builder, and without it no window gets an alpha channel, so
-/// the Mica/Acrylic backdrop of every window renders black.
-///
-/// `icon` must be the app icon even though this window never shows: eframe applies the root's icon (the default
-/// egui one when there is none) to whichever window is active at startup, which is our first real window.
-fn host_options(icon: Arc<egui::IconData>) -> eframe::NativeOptions {
+/// Options for the root OS window, which is itself the first real Explorer window (`windows[0]`).
+/// Additional windows are created as deferred viewports of it (see `app/windows.rs`); if the root
+/// window is closed while others remain open, another window is promoted into it so there is never
+/// a hidden root window (which shows up as a ghost window on Linux/Wayland) and never two roots.
+fn host_options(saved: &Settings, pos: Option<[f32; 2]>, icon: Arc<egui::IconData>) -> eframe::NativeOptions {
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon)
-            .with_transparent(true)
-            .with_visible(false)
-            .with_taskbar(false)
-            .with_decorations(false)
-            .with_inner_size([1.0, 1.0]),
+        viewport: window_builder(saved, pos, icon, true, 1),
         renderer: eframe::Renderer::Glow,
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: false, // Used for testing vsync impact on frame delivery.
@@ -165,22 +154,26 @@ fn host_options(icon: Arc<egui::IconData>) -> eframe::NativeOptions {
     }
 }
 
-/// The `eframe::App` of the hidden root window: it owns the whole `Explorer` and declares all windows each host
-/// frame. Every window is a deferred viewport that paints itself, only when it has something to show, through the
-/// shared `Explorer` (the lock is never contended: eframe runs the host frame and every window's pass one after the
-/// other on the event-loop thread).
+/// The `eframe::App` of the root OS window (`windows[0]`): it owns the shared `Explorer`, draws
+/// `windows[0]` directly, and declares secondary windows (`windows[1..]`) and tool windows as
+/// deferred viewports so each window only paints when it has events or requests a repaint.
 struct Host {
     ex: Arc<std::sync::Mutex<Explorer>>,
-    /// Frames drawn so far: the root window is told to hide itself during the first few (eframe shows a new
-    /// window after its first frame, whatever the builder said).
-    frames: u8,
 }
 
 impl eframe::App for Host {
-    /// Runs when eframe skips `ui` because the hidden root and every window are occluded or minimized:
-    /// ask for one paint pass whenever the host has work that spawns or updates windows.
+    /// Runs when eframe skips `ui` because `ROOT` and every child window are occluded or minimized:
+    /// handle a taskbar close on `ROOT`, or ask for one paint pass when the host has pending work.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let ex = self.ex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ex = self.ex.lock().unwrap_or_else(|e| e.into_inner());
+        if Explorer::viewport_close_requested(ctx, egui::ViewportId::ROOT) {
+            if ex.windows.len() > 1 {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
+                ex.root_close_pending = true;
+            } else {
+                ex.quit();
+            }
+        }
         if ex.needs_host_frame(ctx) {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -190,12 +183,7 @@ impl eframe::App for Host {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if self.frames < 5 {
-            self.frames += 1;
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
-        }
-        self.ex.lock().unwrap_or_else(|e| e.into_inner()).host_frame(&ctx, &self.ex);
+        self.ex.lock().unwrap_or_else(|e| e.into_inner()).host_frame(ui, &self.ex);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
