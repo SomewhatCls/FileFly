@@ -10,13 +10,20 @@ impl Explorer {
     pub(crate) fn pump_search(&mut self) {
         let (show_hidden, fmt) = (self.core.settings.show_hidden, self.core.settings.date_format);
         for t in &mut self.win.tabs {
-            let q = if t.special() {
-                String::new()
+            let trimmed = if t.special() { "" } else { t.search.trim() };
+            let query_changed = if trimmed.is_empty() {
+                !t.search_query.is_empty()
+            } else if trimmed.is_ascii() && t.search_query.is_ascii() {
+                !trimmed.eq_ignore_ascii_case(&t.search_query)
             } else {
-                t.search.trim().to_lowercase()
+                trimmed.to_lowercase() != t.search_query
             };
-            if q != t.search_query || t.chosen_search_scope !=  t.current_search_scope{
-                t.search_query = q;
+            if query_changed || t.chosen_search_scope != t.current_search_scope {
+                t.search_query = if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    trimmed.to_lowercase()
+                };
                 t.current_search_scope = t.chosen_search_scope;
                 on_search_changed(t, show_hidden, fmt, &self.core.waker);
             }

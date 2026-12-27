@@ -418,13 +418,6 @@ impl Explorer {
         self.pump_core();
         icons_pump(ctx);
         sync_fonts(ctx);
-        // Sets number dividers globally.
-        ctx.all_styles_mut(|style| {
-            style.number_formatter = egui::style::NumberFormatter::new(|val, _decimal_range| {
-                // This needs to be changed when different locales are supported.
-                (val as i64).to_formatted_string(&Locale::en)
-            });
-        });
 
         if std::mem::take(&mut self.refresh_pending) {
             for w in &mut self.windows {
@@ -688,14 +681,23 @@ impl Explorer {
         if self.win.session_ended || self.core.settings.session_readonly || !self.owns_session() {
             return;
         }
-        let snap = self.session_snapshot();
+        const CHECK_INTERVAL: Duration = Duration::from_millis(250);
         let id = win_id("saved_session");
-        let (mut seen, mut at, mut saved) = ui
-            .data(|d| d.get_temp::<(Session, Instant, Session)>(id))
-            .unwrap_or_else(|| (snap.clone(), Instant::now(), snap.clone()));
+        let now = Instant::now();
+        let existing = ui.data(|d| d.get_temp::<(Session, Instant, Session, Instant)>(id));
+        if let Some((_, _, _, last_check)) = &existing {
+            let elapsed = now.duration_since(*last_check);
+            if elapsed < CHECK_INTERVAL {
+                ui.ctx().request_repaint_after(CHECK_INTERVAL - elapsed);
+                return;
+            }
+        }
+        let snap = self.session_snapshot();
+        let (mut seen, mut at, mut saved, _) = existing
+            .unwrap_or_else(|| (snap.clone(), now, snap.clone(), now));
         if snap != seen {
             seen = snap.clone();
-            at = Instant::now();
+            at = now;
         }
         self.core.settings.session = snap;
         if seen != saved {
@@ -707,7 +709,7 @@ impl Explorer {
             }
         }
         ui.data_mut(|d| {
-            d.insert_temp(id, (seen, at, saved));
+            d.insert_temp(id, (seen, at, saved, now));
         });
     }
 }

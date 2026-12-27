@@ -349,6 +349,7 @@ impl Explorer {
         let old: HashMap<PathBuf, bool> =
             self.core.quick.iter().map(|q| (q.path.clone(), q.is_dir)).collect();
         self.core.quick = build_quick(&self.core.settings);
+        self.core.pinned_paths = Arc::new(self.core.quick.iter().map(|q| q.path.clone()).collect());
         for q in &mut self.core.quick {
             if let Some(&d) = old.get(&q.path) {
                 q.set_dir(d);
