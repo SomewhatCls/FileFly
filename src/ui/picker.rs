@@ -738,9 +738,14 @@ impl Explorer {
         let win_title = format!("{title} – FileFly");
         let (win_w, win_h) = (m.accessibility_scale * 900.0, m.accessibility_scale * 600.0);
         if p.win_pos.is_none() {
-            p.win_pos = ctx
-                .input(|i| i.viewport().outer_rect)
-                .map(|r| r.center() - vec2(win_w, win_h) / 2.0);
+            let (outer, monitor) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().monitor_size));
+            p.win_pos = outer.map(|r| {
+                let centered = r.center() - vec2(win_w, win_h) / 2.0;
+                match monitor_work_area(&ctx, r.center(), monitor) {
+                    Some(work) => clamp_window_pos(centered, vec2(win_w, win_h), work),
+                    None => centered,
+                }
+            });
         }
         let mut builder = egui::ViewportBuilder::default()
             .with_title(win_title.clone())
