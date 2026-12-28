@@ -183,6 +183,8 @@ impl Explorer {
         tab.search.clear();
         tab.clear_selection();
         tab.rename = None;
+        tab.rename_click_at = None;
+        tab.pinned_new = None;
         tab.pending_scroll = None;
         tab.editing_addr = false;
         tab.view_dirty = true;
@@ -214,6 +216,8 @@ impl Explorer {
         tab.search.clear();
         tab.clear_selection();
         tab.rename = None;
+        tab.rename_click_at = None;
+        tab.pinned_new = None;
         tab.pending_scroll = None;
         tab.editing_addr = false;
         tab.trash = None;

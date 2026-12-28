@@ -536,9 +536,14 @@ impl TableBody {
                     band_enabled,
                     band_start_area,
                 );
+                let first_vis =
+                    ((ui.clip_rect().top() - content_top) / row_h).ceil().max(0.0) as usize;
+                let last_vis =
+                    ((ui.clip_rect().bottom() - content_top) / row_h).floor().max(0.0) as usize;
                 let rows = TableRows {
                     range: range.clone(),
                     row_count,
+                    visible_rows: (first_vis.min(row_count), last_vis),
                     row_ctx: TableRowCtx {
                         avail,
                         row_h,
@@ -586,12 +591,17 @@ fn inside_lazy_window(clip: Rect, target: Rect, row_h: f32) -> bool {
 pub(crate) struct TableRows {
     range: std::ops::Range<usize>,
     row_count: usize,
+    visible_rows: (usize, usize),
     row_ctx: TableRowCtx,
     band: Option<BandUpdate>,
     band_base_id: Id,
 }
 
 impl TableRows {
+    /// Visible row range `(first_visible, last_visible_excl)` within the table's scroll viewport.
+    pub(crate) fn visible_rows(&self) -> (usize, usize) {
+        self.visible_rows
+    }
     /// Applies the active rubber-band drag to `selected`, snapshotting the pre-drag selection on
     /// the first frame of an additive drag. Returns `Some(u.end)` whenever a band update occurred
     /// so the caller can update its keyboard anchor.

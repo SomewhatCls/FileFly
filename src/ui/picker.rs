@@ -418,7 +418,9 @@ impl FolderPicker {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let Ok(md) = fs::metadata(&path) else { return };
+        let spawn_at = self.list.new_item_spawn_index();
         self.list.entries.push(Entry::from_path(name.clone(), path.clone(), &md, self.fmt));
+        self.list.pinned_new = Some((path.clone(), spawn_at));
         self.reveal(path.clone());
         self.problem = None;
         // The table's own inline rename takes over, like "New folder" in the explorer.
@@ -427,6 +429,7 @@ impl FolderPicker {
             is_dir: true,
             path,
             focus_pending: true,
+            click_started: None,
         });
     }
 
@@ -441,6 +444,9 @@ impl FolderPicker {
     /// Ends typing a folder name; `keep` false leaves the name it was created with.
     fn finish_rename(&mut self, keep: bool) {
         if let Some(rs) = self.list.rename.take() {
+            if self.list.pinned_new.take().is_some() {
+                self.list.view_dirty = true;
+            }
             if keep {
                 self.rename_folder(rs.path, rs.text);
             }
@@ -495,6 +501,7 @@ impl FolderPicker {
             is_dir: true,
             path,
             focus_pending: true,
+            click_started: None,
         });
     }
 

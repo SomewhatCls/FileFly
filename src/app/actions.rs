@@ -214,7 +214,9 @@ impl Explorer {
             }
             Action::Paste => self.paste(),
             Action::Rename(p) => {
+                self.win.typeahead.clear();
                 let tab = &mut self.win.tabs[ti];
+                let click_started = tab.rename_click_at.take();
                 if let Some(i) = tab.index_of(&p) {
                     let (name, is_dir) = {
                         let e = &tab.source()[i];
@@ -225,14 +227,28 @@ impl Explorer {
                         is_dir,
                         path: p.clone(),
                         focus_pending: true,
+                        click_started,
                     });
                     tab.select_only(p);
                     tab.scroll_to = tab.view.iter().position(|&v| v == i);
                 }
             }
-            Action::CancelRename => self.win.tabs[ti].rename = None,
+            Action::CancelRename => {
+                let tab = &mut self.win.tabs[ti];
+                tab.rename = None;
+                tab.rename_click_at = None;
+                if tab.pinned_new.take().is_some() {
+                    tab.view_dirty = true;
+                }
+            }
             Action::CommitRename(p, new_name) => {
-                self.win.tabs[ti].rename = None;
+                let tab = &mut self.win.tabs[ti];
+                tab.rename = None;
+                tab.rename_click_at = None;
+                let was_pinned = tab.pinned_new.take().is_some();
+                if was_pinned {
+                    tab.view_dirty = true;
+                }
                 let new_name = new_name.trim().to_owned();
                 let old_name = p
                     .file_name()
@@ -477,11 +493,9 @@ impl Explorer {
             }
             Action::NewFolder => {
                 let target = unique_folder_name(&self.win.tabs[ti].dir.join("New folder"));
+                let spawn_at = self.win.tabs[ti].new_item_spawn_index();
                 match fs::create_dir(&target) {
-                    Ok(()) => {
-                        self.win.tabs[ti].pending_rename = Some(target);
-                        self.reload_visible_same_dir(ti);
-                    }
+                    Ok(()) => self.start_new_entry_rename(ti, target, spawn_at),
                     Err(e) => {
                         let msg = format!("Could not create folder: {e}");
                         if is_denied_io(&e) {
@@ -495,11 +509,9 @@ impl Explorer {
             // Attempts to create empty, extensionless file.
             Action::NewFile => {
                 let target = unique_copy_name(&self.win.tabs[ti].dir.join("New File"));
+                let spawn_at = self.win.tabs[ti].new_item_spawn_index();
                 match File::create_new(&target) {
-                    Ok(_) => {
-                        self.win.tabs[ti].pending_rename = Some(target);
-                        self.reload_visible_same_dir(ti);
-                    }
+                    Ok(_) => self.start_new_entry_rename(ti, target, spawn_at),
                     Err(e) => {
                         let message = format!("Could not create file: {e}");
 
@@ -691,6 +703,51 @@ impl Explorer {
                 }
             }
         }
+    }
+
+    /// Inserts a newly created file/folder immediately into `tab` at the user's current viewport
+    /// and starts inline rename on the same frame, without waiting for a background directory
+    /// re-listing.
+    fn start_new_entry_rename(&mut self, ti: usize, target: PathBuf, spawn_at: usize) {
+        self.win.typeahead.clear();
+        let fmt = self.core.settings.date_format;
+        let tab = &mut self.win.tabs[ti];
+        tab.rename_click_at = None;
+        tab.pinned_new = Some((target.clone(), spawn_at));
+        if !tab.searching() {
+            if let Ok(md) = fs::metadata(&target) {
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let is_dir = md.is_dir();
+                let entry = Entry::from_path(name.clone(), target.clone(), &md, fmt);
+                let idx = tab.entries.len();
+                tab.entries.push(entry);
+                tab.lookup.insert(target.clone(), idx);
+                tab.rename = Some(RenameState {
+                    text: name,
+                    is_dir,
+                    path: target.clone(),
+                    focus_pending: true,
+                    click_started: None,
+                });
+                tab.select_only(target.clone());
+                rebuild_view(tab);
+                if let Some(pos) = tab
+                    .view
+                    .iter()
+                    .position(|&i| same_path(&tab.entries[i].path, &target))
+                {
+                    tab.scroll_to = Some(pos);
+                    tab.scroll_center = false;
+                }
+                self.reload_visible_same_dir(ti);
+                return;
+            }
+        }
+        tab.pending_rename = Some(target);
+        self.reload_visible_same_dir(ti);
     }
 }
 

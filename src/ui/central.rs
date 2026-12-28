@@ -348,6 +348,15 @@ impl Explorer {
                 self.refresh_tab(i, None);
             }
         }
+        let mut reset_typeahead = false;
+        for t in &mut self.win.tabs {
+            if std::mem::take(&mut t.typeahead_reset) {
+                reset_typeahead = true;
+            }
+        }
+        if reset_typeahead {
+            self.win.typeahead.clear();
+        }
         self.draw_type_ahead(ui, &panes);
         self.tab_drag_overlay(ui, &panes);
     }

@@ -225,5 +225,77 @@ pub(crate) fn rebuild_view(tab: &mut Tab) {
             o.reverse()
         }
     });
+    if !tab.searching() {
+        if let Some((ref pinned_path, target_pos)) = tab.pinned_new {
+            if let Some(cur_pos) = tab
+                .view
+                .iter()
+                .position(|&i| same_path(&entries[i].path, pinned_path))
+            {
+                let entry_idx = tab.view.remove(cur_pos);
+                let insert_at = target_pos.min(tab.view.len());
+                tab.view.insert(insert_at, entry_idx);
+            }
+        }
+    }
     tab.view_dirty = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_entry(name: &str, is_dir: bool) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            name_lc: name.to_lowercase(),
+            path: PathBuf::from(format!("C:\\test\\{name}")),
+            is_dir,
+            is_link: false,
+            size: 0,
+            dir_size: None,
+            dir_partial: false,
+            modified: None,
+            date_text: String::new(),
+            type_text: String::new(),
+            icon_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn new_item_spawns_at_viewport_and_resorts_when_unpinned() {
+        let mut tab = Tab::new(1, PathBuf::from("C:\\test"));
+        tab.entries = vec![
+            fake_entry("Alpha", true),
+            fake_entry("Bravo", true),
+            fake_entry("Charlie", true),
+            fake_entry("Delta", true),
+            fake_entry("New folder", true),
+            fake_entry("Zulu", true),
+        ];
+        rebuild_view(&mut tab);
+        // Normal alphabetical order puts "New folder" at index 4 (between Delta and Zulu).
+        fn names(t: &Tab) -> Vec<&str> {
+            t.view.iter().map(|&i| t.entries[i].name.as_str()).collect()
+        }
+        assert_eq!(names(&tab), vec!["Alpha", "Bravo", "Charlie", "Delta", "New folder", "Zulu"]);
+
+        // Viewport showing rows 0..3 (top of a longer list) -> spawns at row 2 (bottom of viewport).
+        tab.visible_rows = (0, 3);
+        assert_eq!(tab.new_item_spawn_index(), 2);
+
+        // Viewport showing the bottom of the list -> spawns at the very bottom (len).
+        tab.visible_rows = (0, 10);
+        assert_eq!(tab.new_item_spawn_index(), 6);
+
+        // Pinning "New folder" at index 2 keeps it at the bottom of the top viewport on rebuild.
+        tab.pinned_new = Some((PathBuf::from("C:\\test\\New folder"), 2));
+        rebuild_view(&mut tab);
+        assert_eq!(names(&tab), vec!["Alpha", "Bravo", "New folder", "Charlie", "Delta", "Zulu"]);
+
+        // Clearing the pin restores normal sorted order.
+        tab.pinned_new = None;
+        rebuild_view(&mut tab);
+        assert_eq!(names(&tab), vec!["Alpha", "Bravo", "Charlie", "Delta", "New folder", "Zulu"]);
+    }
 }

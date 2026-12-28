@@ -39,6 +39,14 @@ impl TypeAhead {
         !self.text.is_empty() && self.last_key.elapsed() < TIMEOUT
     }
 
+    /// Clears the active type-ahead query and cycling state (e.g. on mouse click or rename start).
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.cycling = None;
+        self.last_current = None;
+        self.last_kind = None;
+    }
+
     /// Processes `typed` against a visible list of `len` items (with `starts(pos, prefix)` testing
     /// lowercased names). During repeated-key cycling the displayed `text` is kept to that single
     /// character instead of growing (`"aaa"`).
@@ -341,5 +349,10 @@ mod tests {
         assert_eq!(step_items(&mut ta, &mut cur, Some(false), "b"), Some(3)); // file "banana.txt"
         assert_eq!(ta.text, "b");
         assert_eq!(step_items(&mut ta, &mut cur, Some(false), "a"), Some(3)); // "ba" -> "banana.txt"
+
+        // Clearing type-ahead (e.g. on mouse click or rename start) ends the active query.
+        ta.clear();
+        assert!(!ta.active());
+        assert_eq!(ta.text, "");
     }
 }

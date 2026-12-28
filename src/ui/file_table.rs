@@ -44,6 +44,25 @@ pub(crate) enum TableMode {
     Picker { can_make: bool },
 }
 
+/// System double-click window (and never shorter than egui's own double-click delay), used so
+/// a fast second click on an item that just entered click-to-rename still opens it instead.
+fn double_click_delay(ui: &Ui) -> Duration {
+    #[cfg(windows)]
+    let sys_ms = {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetDoubleClickTime() -> u32;
+        }
+        // SAFETY: takes no arguments and returns the system double-click time in milliseconds.
+        unsafe { GetDoubleClickTime() }.clamp(300, 1000) as u64
+    };
+    #[cfg(not(windows))]
+    let sys_ms = 500u64;
+
+    let egui_secs = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+    Duration::from_millis(sys_ms).max(Duration::from_secs_f64(egui_secs.max(0.0)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn table_ui(
     ui: &mut Ui,
@@ -70,7 +89,11 @@ pub(crate) fn table_ui(
         selected,
         anchor,
         typeahead_kind,
+        typeahead_reset,
         rename,
+        rename_click_at,
+        visible_rows,
+        pinned_new,
         scroll_to,
         scroll_center,
         sort_col,
@@ -229,6 +252,7 @@ pub(crate) fn table_ui(
             *sort_col = sorts[c];
             *sort_asc = true;
         }
+        *pinned_new = None;
         *view_dirty = true;
     }
     if new_cols != base_cols {
@@ -245,6 +269,7 @@ pub(crate) fn table_ui(
         selected.clear();
         *anchor = None;
         *typeahead_kind = None;
+        *typeahead_reset = true;
     }
     if let TableMode::Picker { can_make } = mode {
         // The folder picker only offers "New folder" on empty space.
@@ -296,6 +321,7 @@ pub(crate) fn table_ui(
     }
 
     if view.is_empty() {
+        *visible_rows = (0, 0);
         let msg = if *loading {
             "Loading…"
         } else if !search.trim().is_empty() {
@@ -329,6 +355,7 @@ pub(crate) fn table_ui(
         scroll_to,
         scroll_center,
         |ui, list| {
+            *visible_rows = list.visible_rows();
             if let Some(end) =
                 list.apply_band(ui, selected, |vi| entries[view[vi]].path.clone())
             {
@@ -338,6 +365,7 @@ pub(crate) fn table_ui(
                 if selected.is_empty() {
                     *typeahead_kind = None;
                 }
+                *typeahead_reset = true;
             }
             list.for_each_row(ui, |ui, vi, row_ctx| {
                 let e = &entries[view[vi]];
@@ -405,11 +433,28 @@ pub(crate) fn table_ui(
                     let er = name_rect.shrink2(vec2(0.0, m.accessibility_scale * 2.0));
                     let te = egui::TextEdit::singleline(&mut rs.text)
                         .id(id)
+                        .font(FontId::proportional(m.font))
                         .margin(Margin::symmetric(4, 0))
                         .desired_width(er.width())
                         .align(Align2::LEFT_CENTER);
-                    let tr = ui.put(er, te);
-                    if rs.focus_pending {
+                    // Use `new_child` (not `scope_builder` / `put`) so rendering the TextEdit
+                    // never calls `advance_cursor_after_rect` on the parent ScrollArea, which
+                    // would expand or contract the table rows.
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
+                    child.spacing_mut().interact_size.y = 0.0;
+                    let tr = child.add_sized(er.size(), te);
+                    let fast_reclick_to_open = rs.click_started.is_some_and(|t| {
+                        t.elapsed() <= double_click_delay(ui)
+                            && rs.text == e.name
+                            && ui.input(|i| {
+                                i.pointer.primary_clicked()
+                                    && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
+                            })
+                    });
+                    if fast_reclick_to_open {
+                        actions.push(Action::CancelRename);
+                        actions.push(Action::Open(rs.path.clone()));
+                    } else if rs.focus_pending {
                         tr.request_focus();
                         let total_chars = rs.text.chars().count();
                         let stem = if rs.is_dir {
@@ -495,7 +540,9 @@ pub(crate) fn table_ui(
                 }
 
                 if (resp.clicked() || resp.secondary_clicked()) && !renaming_here && !picker {
+                    let was_sole_selected = is_sel && selected.len() == 1;
                     let mods = ui.input(|i| i.modifiers);
+                    *typeahead_reset = true;
                     if resp.clicked() && mods.command {
                         // Ctrl-click toggles one item.
                         if !selected.remove(&e.path) {
@@ -525,6 +572,19 @@ pub(crate) fn table_ui(
                         } else {
                             None
                         };
+                        let plain_click = !mods.command
+                            && !mods.shift
+                            && !resp.double_clicked()
+                            && !resp.triple_clicked();
+                        let on_name = resp
+                            .interact_pointer_pos()
+                            .is_some_and(|p| name_rect.contains(p));
+                        let can_rename = archive_of(&e.path).is_none()
+                            && !touches_locked(locked, std::slice::from_ref(&e.path));
+                        if plain_click && was_sole_selected && on_name && can_rename {
+                            *rename_click_at = Some(Instant::now());
+                            actions.push(Action::Rename(e.path.clone()));
+                        }
                     } else if resp.secondary_clicked() && !is_sel {
                         *typeahead_kind = None;
                     }

@@ -56,6 +56,7 @@ impl Explorer {
                                     .collect();
                                 t.entries = entries;
                                 t.view_dirty = true;
+                                let mut started_rename = None;
                                 if let Some(p) = t.pending_rename.take() {
                                     if let Some(&i) = t.lookup.get(&p) {
                                         t.rename = Some(RenameState {
@@ -63,9 +64,15 @@ impl Explorer {
                                             is_dir: t.entries[i].is_dir,
                                             path: p.clone(),
                                             focus_pending: true,
+                                            click_started: None,
                                         });
-                                        t.select_only(p);
+                                        t.rename_click_at = None;
+                                        t.select_only(p.clone());
+                                        started_rename = Some(p);
                                     }
+                                }
+                                if t.rename.is_none() && t.pending_rename.is_none() {
+                                    t.pinned_new = None;
                                 }
                                 if !t.searching() {
                                     let lookup = &t.lookup;
@@ -78,6 +85,15 @@ impl Explorer {
                                 // list changes. Rebuild now, before anything else touches them
                                 // (deleting a file used to leave an out-of-range index behind).
                                 rebuild_view(t);
+                                if let Some(p) = started_rename {
+                                    if let Some(pos) =
+                                        t.view.iter().position(|&i| same_path(&t.entries[i].path, &p))
+                                    {
+                                        t.scroll_to = Some(pos);
+                                        t.scroll_center = false;
+                                    }
+                                    self.win.typeahead.clear();
+                                }
                                 if let Some(p) = t.pending_scroll.take() {
                                     if let Some(pos) =
                                         t.view.iter().position(|&i| same_path(&t.entries[i].path, &p))
@@ -263,6 +279,8 @@ impl Explorer {
                     }
                     if let Some(t) = self.win.tabs.iter_mut().find(|t| t.id == tab) {
                         if rename {
+                            let spawn_at = t.new_item_spawn_index();
+                            t.pinned_new = created.first().map(|p| (p.clone(), spawn_at));
                             t.pending_rename = created.first().cloned();
                         } else if !created.is_empty() {
                             t.selected = created.iter().cloned().collect();
