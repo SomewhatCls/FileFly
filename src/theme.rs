@@ -754,12 +754,66 @@ pub(crate) fn find_window(_title: &str) -> Option<NativeWindow> {
 /// the window drawing it changes), and with which look.
 type AppliedBackdrop = (isize, bool, TransparencyEffect);
 
+/// Strips `WS_CAPTION | WS_THICKFRAME | WS_BORDER` (and `WS_EX_WINDOWEDGE`) from an undecorated
+/// Win32 window on legacy Intel WDDM <= 2.0 / WDDM 1.x WGL drivers. Those drivers compute the WGL
+/// presentation offset from `GWL_STYLE` instead of `WM_NCCALCSIZE`, shifting the entire frame
+/// downward/rightward unless these frame style bits are removed.
+#[cfg(windows)]
+pub fn strip_legacy_frame_styles(window: &impl raw_window_handle::HasWindowHandle) {
+    use raw_window_handle::RawWindowHandle;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_BORDER: isize = 0x0080_0000;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+    const SWP_FLAGS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020; // NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::Win32(w) = handle.as_raw() {
+            let hwnd = w.hwnd.get();
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let next_style = style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER);
+                if next_style != style {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+                }
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let next_ex = ex & !WS_EX_WINDOWEDGE;
+                if next_ex != ex {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                }
+                if next_style != style || next_ex != ex {
+                    SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn strip_legacy_frame_styles(_window: &impl raw_window_handle::HasWindowHandle) {}
+
 /// Gives the window of this process titled `title` the same backdrop, rounded corners and shadow as the main
 /// window, unless exactly that OS window already has this look (`memo` is where the caller keeps that fact).
 /// Remembering the OS handle rather than a flag matters: a recreated window starts bare, and a flag set for
 /// its predecessor would keep it that way (see-through). Does nothing while the window does not exist yet,
 /// so the caller can simply call it every frame.
-pub(crate) fn ensure_backdrop(ctx: &egui::Context, memo: egui::Id, title: &str, dark: bool, effect: TransparencyEffect) {
+pub(crate) fn ensure_backdrop(
+    ctx: &egui::Context,
+    memo: egui::Id,
+    title: &str,
+    dark: bool,
+    effect: TransparencyEffect,
+    custom_frame: bool,
+) {
     let Some(w) = find_window(title) else { return };
     let want: AppliedBackdrop = (w.id(), dark, effect);
     if ctx.data(|d| d.get_temp::<AppliedBackdrop>(memo)) == Some(want) {
@@ -770,6 +824,13 @@ pub(crate) fn ensure_backdrop(ctx: &egui::Context, memo: egui::Id, title: &str, 
         apply_backdrop(&w, dark, effect);
     }
     #[cfg(windows)]
-    style_frameless(&w);
+    if custom_frame {
+        if crate::settings::legacy_wgl_custom_frame() {
+            strip_legacy_frame_styles(&w);
+        } else {
+            style_frameless(&w);
+        }
+    }
+    let _ = custom_frame;
     ctx.data_mut(|d| d.insert_temp(memo, want));
 }

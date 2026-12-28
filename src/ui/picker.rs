@@ -771,7 +771,7 @@ impl Explorer {
             let key = Id::unique(("folder-picker-backdrop", instance));
             // No effect is set while transparency is off (or the owner's OS window is not known yet).
             if let Some(effect) = transparency {
-                ensure_backdrop(ui.ctx(), key, &win_title, pal.dark, effect);
+                ensure_backdrop(ui.ctx(), key, &win_title, pal.dark, effect, self.win.use_custom_window_frame);
             }
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 input.cancel = true;

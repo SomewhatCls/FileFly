@@ -249,7 +249,7 @@ pub(crate) fn render_tool_window(
 
     // Backdrop over the whole window. The native window only exists once it has been shown and can be
     // replaced by a new one later, so this is checked every frame against the actual OS window.
-    ensure_backdrop(ui.ctx(), backdrop_key, &win_title, pal.dark, spec.transparency);
+    ensure_backdrop(ui.ctx(), backdrop_key, &win_title, pal.dark, spec.transparency, spec.custom_frame);
     let full = ui.max_rect();
     let r_win = window_corner_radius(ui.ctx(), spec.custom_frame);
     ui.layer_painter(egui::LayerId::background())

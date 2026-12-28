@@ -557,7 +557,11 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
             m,
             pal,
             "Custom window frame",
-            Some("Use the custom integrated window control title bar of the App."),
+            Some(if legacy_wgl_custom_frame() {
+                "Compatibility mode for your GPU disables Windows snapping and drop shadows."
+            } else {
+                "Use the custom integrated window control title bar of the App."
+            }),
             |ui| fl_switch(ui, m, pal, &mut sp.s.custom_frame),
         );
         fl_divider(ui, m, pal);

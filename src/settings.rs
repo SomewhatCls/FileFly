@@ -22,8 +22,7 @@ pub(crate) enum TransparencyEffect {
 
 impl TransparencyEffect {
     /// The effects this system supports, in the order the Settings page lists them.
-    /// Mica needs Windows 11 (build 22000+), Acrylic needs Windows 10 1809+ (build 17763+) with a
-    /// WDDM 2.0+ GPU driver (legacy WDDM 1.x WGL drivers misalign transparent undecorated windows);
+    /// Mica needs Windows 11 (build 22000+), Acrylic needs Windows 10 1809+ (build 17763+);
     /// elsewhere there are none.
     pub(crate) fn available() -> &'static [TransparencyEffect] {
         static LIST: std::sync::OnceLock<&'static [TransparencyEffect]> = std::sync::OnceLock::new();
@@ -32,7 +31,7 @@ impl TransparencyEffect {
                 return &[TransparencyEffect::None];
             }
             let build = System::kernel_version().ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-            if build < 17763 || !wddm_supports_transparency() {
+            if build < 17763 {
                 return &[TransparencyEffect::None];
             }
             if build >= 22000 {
@@ -49,8 +48,8 @@ impl TransparencyEffect {
     }
 
     /// Whether OS windows should be created with `with_transparent(true)`.
-    /// On Windows, only enable when backdrop transparency is supported (avoiding `DwmEnableBlurBehindWindow`
-    /// on legacy WDDM 1.x drivers). On Linux/macOS, keep it enabled for client-drawn rounded corners.
+    /// Enabled on Windows when backdrop transparency is supported, and on Linux/macOS for
+    /// client-drawn rounded corners.
     pub(crate) fn use_transparent_viewport() -> bool {
         if cfg!(windows) {
             Self::is_supported()
@@ -217,7 +216,7 @@ impl Default for Settings {
             left_drag_space: true,
             window_size: None,
             window_pos: None,
-            custom_frame: true,
+            custom_frame: !legacy_wgl_custom_frame(),
             compact: false,
             blur_paning: true,
             session: Session::default(),
@@ -349,11 +348,11 @@ pub(crate) fn save_settings(s: &Settings) {
     }
 }
 
-/// Queries the Windows Display Driver Model (WDDM) version of the primary attached display
-/// adapter via `D3DKMTQueryAdapterInfo(KMTQAITYPE_DRIVERVERSION)`.
-/// Returns values such as `1200` (WDDM 1.2), `1300` (WDDM 1.3), `2000` (WDDM 2.0), `3100` (WDDM 3.1).
+/// Queries `(wddm_version, is_intel)` of the primary attached display adapter via
+/// `EnumDisplayDevicesW` + `D3DKMTQueryAdapterInfo(KMTQAITYPE_DRIVERVERSION)`.
+/// WDDM values look like `1200` (1.2), `1300` (1.3), `2000` (2.0), `3100` (3.1).
 #[cfg(windows)]
-fn primary_wddm_version() -> Option<u32> {
+fn primary_adapter_info() -> Option<(u32, bool)> {
     use core::ffi::c_void;
 
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
@@ -414,8 +413,8 @@ fn primary_wddm_version() -> Option<u32> {
         fn D3DKMTCloseAdapter(data: *const CloseAdapter) -> i32;
     }
 
-    let mut primary: Option<[u16; 32]> = None;
-    let mut fallback: Option<[u16; 32]> = None;
+    let mut primary: Option<([u16; 32], bool)> = None;
+    let mut fallback: Option<([u16; 32], bool)> = None;
     for i in 0..64 {
         let mut dd = DisplayDeviceW {
             cb: std::mem::size_of::<DisplayDeviceW>() as u32,
@@ -431,16 +430,21 @@ fn primary_wddm_version() -> Option<u32> {
         if dd.state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0 {
             continue;
         }
+        let id_len = dd.device_id.iter().position(|&c| c == 0).unwrap_or(dd.device_id.len());
+        let name_len = dd.device_string.iter().position(|&c| c == 0).unwrap_or(dd.device_string.len());
+        let id_str = String::from_utf16_lossy(&dd.device_id[..id_len]).to_ascii_uppercase();
+        let name_str = String::from_utf16_lossy(&dd.device_string[..name_len]).to_ascii_lowercase();
+        let is_intel = id_str.contains("VEN_8086") || name_str.contains("intel");
         if dd.state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
-            primary = Some(dd.device_name);
+            primary = Some((dd.device_name, is_intel));
             break;
         }
         if fallback.is_none() {
-            fallback = Some(dd.device_name);
+            fallback = Some((dd.device_name, is_intel));
         }
     }
 
-    let device_name = primary.or(fallback)?;
+    let (device_name, is_intel) = primary.or(fallback)?;
     let mut open = OpenAdapterFromGdiDisplayName {
         device_name,
         adapter: 0,
@@ -464,20 +468,28 @@ fn primary_wddm_version() -> Option<u32> {
         D3DKMTCloseAdapter(&close);
     }
 
-    (status >= 0 && driver_version > 0).then_some(driver_version)
+    (status >= 0 && driver_version > 0).then_some((driver_version, is_intel))
 }
 
-/// Legacy WDDM 1.x GPU drivers (`< 2000`, e.g. Intel HD 2000–4000, Microsoft Basic Display Adapter)
-/// do not reliably composite transparent WGL windows with custom frames.
-#[cfg(windows)]
-fn wddm_supports_transparency() -> bool {
-    const KMT_DRIVERVERSION_WDDM_2_0: u32 = 2000;
-    primary_wddm_version().is_none_or(|v| v >= KMT_DRIVERVERSION_WDDM_2_0)
-}
-
-#[cfg(not(windows))]
-fn wddm_supports_transparency() -> bool {
-    false
+/// True when the primary display adapter is a legacy Intel WDDM <= 2.0 GPU (e.g. Haswell HD 4600 /
+/// Broadwell on the discontinued 15.40 driver branch) or any WDDM 1.x adapter whose WGL ICD offsets
+/// undecorated windows that keep `WS_CAPTION | WS_SIZEBOX` via `WM_NCCALCSIZE`.
+pub(crate) fn legacy_wgl_custom_frame() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            const KMT_DRIVERVERSION_WDDM_2_0: u32 = 2000;
+            const KMT_DRIVERVERSION_WDDM_2_1: u32 = 2100;
+            primary_adapter_info().is_some_and(|(v, is_intel)| {
+                v < KMT_DRIVERVERSION_WDDM_2_0 || (is_intel && v < KMT_DRIVERVERSION_WDDM_2_1)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
 }
 
 #[cfg(test)]
@@ -498,7 +510,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn primary_wddm_version_returns_valid_driver_model() {
-        let v = primary_wddm_version().expect("primary display adapter should report WDDM version");
+        let (v, _) = primary_adapter_info().expect("primary display adapter should report WDDM version");
         assert!(v >= 1000, "unexpected WDDM version: {v}");
     }
 }
