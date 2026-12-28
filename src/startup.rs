@@ -138,10 +138,31 @@ pub(crate) fn run() -> eframe::Result<()> {
     )
 }
 
-/// Options for the root OS window, which is itself the first real Explorer window (`windows[0]`).
-/// Additional windows are created as deferred viewports of it (see `app/windows.rs`); if the root
-/// window is closed while others remain open, another window is promoted into it so there is never
-/// a hidden root window (which shows up as a ghost window on Linux/Wayland) and never two roots.
+/// Options for the root OS window.
+/// On Windows, `ViewportId::ROOT` is an invisible host viewport (never shown in the taskbar or
+/// Alt+Tab) so every visible Explorer window is a symmetric deferred viewport that closes natively
+/// with zero promotion/teleporting artifacts. On Linux/macOS, `windows[0]` IS `ViewportId::ROOT`
+/// so KDE/GNOME never show a ghost taskbar frame.
+#[cfg(windows)]
+fn host_options(_saved: &Settings, _pos: Option<[f32; 2]>, _icon: Arc<egui::IconData>) -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
+        .with_visible(false)
+        .with_inner_size([1.0, 1.0])
+        .with_decorations(false)
+        .with_taskbar(false)
+        .with_transparent(TransparencyEffect::use_transparent_viewport());
+    eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false, // Used for testing vsync impact on frame delivery.
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(not(windows))]
 fn host_options(saved: &Settings, pos: Option<[f32; 2]>, icon: Arc<egui::IconData>) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: window_builder(saved, pos, icon, true, 1),
@@ -165,7 +186,9 @@ impl eframe::App for Host {
     /// Runs when eframe skips `ui` because `ROOT` and every child window are occluded or minimized:
     /// handle a taskbar close on `ROOT`, or ask for one paint pass when the host has pending work.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut ex = self.ex.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(windows))]
         if Explorer::viewport_close_requested(ctx, egui::ViewportId::ROOT) {
             if ex.windows.len() > 1 {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);

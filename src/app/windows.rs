@@ -230,9 +230,10 @@ impl Explorer {
         }
         icons_drop_window(serial);
 
+        #[cfg(not(windows))]
         if i == 0 {
-            // Promote the next window into `ViewportId::ROOT`, reusing `ROOT`'s OS window handle and
-            // GL context while hiding the promoted window's old deferred OS window so eframe destroys it.
+            // Linux/macOS: promote the next window into `ViewportId::ROOT`, reusing `ROOT`'s OS
+            // window handle and GL context while hiding the promoted window's old deferred window.
             let promoted = &mut self.windows[0];
             let old_vid = promoted.vid;
             let old_native = promoted.native.take();
@@ -279,7 +280,12 @@ impl Explorer {
         } else if let Some(n) = &removed.native {
             hide_window(n);
         }
+        #[cfg(windows)]
+        if let Some(n) = &removed.native {
+            hide_window(n);
+        }
 
+        self.host_sync_pending = true;
         self.sync_window_ids();
         if self.focus == serial {
             self.focus = self.windows[0].serial;
@@ -465,21 +471,27 @@ impl Explorer {
     /// not yet declared to eframe, a minimized window whose OS close was requested (e.g. from the taskbar),
     /// or a deferred tool window needing to open or close.
     pub(crate) fn needs_host_frame(&self, ctx: &egui::Context) -> bool {
+        #[cfg(windows)]
+        let deferred_start = 0;
+        #[cfg(not(windows))]
+        let deferred_start = 1;
         self.core.peers.has_inbox()
             || !self.pending.is_empty()
             || self.refresh_pending
             || self.root_close_pending
-            || self.windows.iter().skip(1).any(|w| !w.declared)
+            || self.host_sync_pending
+            || self.windows.iter().skip(deferred_start).any(|w| !w.declared)
             || self.windows.iter().any(|w| Self::viewport_close_requested(ctx, w.vid))
             || self.ops_window_needs_sync()
             || self.format_window_needs_sync()
     }
 
-    /// One host frame on `ViewportId::ROOT`: shared bookkeeping, drawing `windows[0]` directly, and
-    /// declaring every secondary window (`windows[1..]`) and tool window as a deferred viewport.
+    /// One host frame on `ViewportId::ROOT`: shared bookkeeping, drawing `windows[0]` directly on
+    /// Linux/macOS, and declaring deferred Explorer windows and tool windows.
     pub(crate) fn host_frame(&mut self, ui: &mut Ui, shared: &Arc<std::sync::Mutex<Explorer>>) {
         let ctx = ui.ctx().clone();
         self.ctx = ctx.clone();
+        self.host_sync_pending = false;
 
         let had_pending = !self.pending.is_empty();
         self.run_pending();
@@ -491,11 +503,14 @@ impl Explorer {
             for w in &mut self.windows {
                 w.refresh_shell(&self.core.settings);
             }
-            // `ROOT` is not updated via `show_viewport_deferred`'s builder, so patch its decorations directly.
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::ROOT,
-                egui::ViewportCommand::Decorations(!self.core.settings.custom_frame),
-            );
+            #[cfg(not(windows))]
+            {
+                // `ROOT` is not updated via `show_viewport_deferred`'s builder, so patch its decorations directly.
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Decorations(!self.core.settings.custom_frame),
+                );
+            }
             if let Some(builder) = self.ops_builder.take() {
                 self.ops_builder = Some(builder.with_decorations(!self.core.settings.custom_frame));
             }
@@ -505,24 +520,31 @@ impl Explorer {
             self.apply_render_settings();
         }
 
-        // Handle OS close requests for `ROOT` (`windows[0]`). When other windows remain open, cancel
-        // the OS close on `ROOT` and promote `windows[1]` into `ROOT` before drawing this frame.
-        let root_close = std::mem::take(&mut self.root_close_pending)
-            || Self::viewport_close_requested(&ctx, egui::ViewportId::ROOT);
-        if root_close {
-            if self.windows.len() > 1 {
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
+        #[cfg(not(windows))]
+        {
+            // Handle OS close requests for `ROOT` (`windows[0]`). When other windows remain open, cancel
+            // the OS close on `ROOT` and promote `windows[1]` into `ROOT` before drawing this frame.
+            let root_close = std::mem::take(&mut self.root_close_pending)
+                || Self::viewport_close_requested(&ctx, egui::ViewportId::ROOT);
+            if root_close {
+                if self.windows.len() > 1 {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
+                }
+                let root_serial = self.windows[0].serial;
+                self.close_window(root_serial);
             }
-            let root_serial = self.windows[0].serial;
-            self.close_window(root_serial);
         }
 
-        // Minimized deferred child viewports do not run their own UI callback in eframe, so a taskbar
+        #[cfg(windows)]
+        let deferred_start = 0;
+        #[cfg(not(windows))]
+        let deferred_start = 1;
+        // Minimized deferred viewports do not run their own UI callback in eframe, so a taskbar
         // close request (`ViewportEvent::Close`) would otherwise wait until the window is restored.
         let closing_children: Vec<u64> = self
             .windows
             .iter()
-            .skip(1)
+            .skip(deferred_start)
             .filter(|w| Self::viewport_close_requested(&ctx, w.vid))
             .map(|w| w.serial)
             .collect();
@@ -530,14 +552,17 @@ impl Explorer {
             self.close_window(serial);
         }
 
-        // Draw `windows[0]` (`ViewportId::ROOT`) directly in this pass.
-        let root_serial = self.windows[0].serial;
-        icons_begin_window(&ctx, root_serial);
-        if ui.input(|inp| inp.focused) && self.focus != root_serial {
-            self.focus = root_serial;
-            self.repaint_other_windows(&ctx, root_serial);
+        #[cfg(not(windows))]
+        {
+            // Draw `windows[0]` (`ViewportId::ROOT`) directly in this pass.
+            let root_serial = self.windows[0].serial;
+            icons_begin_window(&ctx, root_serial);
+            if ui.input(|inp| inp.focused) && self.focus != root_serial {
+                self.focus = root_serial;
+                self.repaint_other_windows(&ctx, root_serial);
+            }
+            let _ = self.with_window(0, |ex| ex.window_frame(ui));
         }
-        let _ = self.with_window(0, |ex| ex.window_frame(ui));
 
         let had_new_pending = !self.pending.is_empty();
         if had_new_pending {
@@ -545,8 +570,8 @@ impl Explorer {
         }
 
         self.sync_window_ids();
-        // Declares all secondary windows (a window that is no longer declared is closed). Each one paints itself.
-        for w in self.windows.iter_mut().skip(1) {
+        // Declares all deferred Explorer windows (a window that is no longer declared is closed).
+        for w in self.windows.iter_mut().skip(deferred_start) {
             w.declared = true;
             let (serial, vid, builder) = (w.serial, w.vid, w.builder.clone());
             let shared = Arc::clone(shared);
@@ -909,24 +934,43 @@ mod tests {
     }
 
     #[test]
-    fn closing_root_window_promotes_next_window_with_single_root() {
+    fn closing_first_window_preserves_root_invariant() {
         let mut ex = Explorer::new(Some(PathBuf::from(".")), None, Arc::new(egui::IconData::default()));
         let first_serial = ex.windows[0].serial;
-        assert_eq!(ex.windows[0].vid, egui::ViewportId::ROOT);
-        assert!(ex.windows[0].declared);
+        #[cfg(windows)]
+        {
+            assert_ne!(ex.windows[0].vid, egui::ViewportId::ROOT);
+            assert!(!ex.windows[0].declared);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(ex.windows[0].vid, egui::ViewportId::ROOT);
+            assert!(ex.windows[0].declared);
+        }
 
         ex.open_window(PathBuf::from("."), None);
         assert_eq!(ex.windows.len(), 2);
         let second_serial = ex.windows[1].serial;
-        assert_ne!(ex.windows[1].vid, egui::ViewportId::ROOT);
+        let second_vid = ex.windows[1].vid;
+        assert_ne!(second_vid, egui::ViewportId::ROOT);
 
         ex.close_window(first_serial);
         assert_eq!(ex.windows.len(), 1);
         assert_eq!(ex.windows[0].serial, second_serial);
-        assert_eq!(ex.windows[0].vid, egui::ViewportId::ROOT);
-        assert!(ex.windows[0].declared);
-        let root_count = ex.windows.iter().filter(|w| w.vid == egui::ViewportId::ROOT).count();
-        assert_eq!(root_count, 1, "there must always be exactly one ROOT window");
+        #[cfg(windows)]
+        {
+            // Windows: every visible window keeps its own deferred viewport (no HWND swap).
+            assert_eq!(ex.windows[0].vid, second_vid);
+            assert!(ex.host_sync_pending);
+        }
+        #[cfg(not(windows))]
+        {
+            // Linux/macOS: the surviving window is promoted into the single ROOT.
+            assert_eq!(ex.windows[0].vid, egui::ViewportId::ROOT);
+            assert!(ex.windows[0].declared);
+            let root_count = ex.windows.iter().filter(|w| w.vid == egui::ViewportId::ROOT).count();
+            assert_eq!(root_count, 1, "there must always be exactly one ROOT window");
+        }
 
         ex.core.peers.shutdown();
     }
