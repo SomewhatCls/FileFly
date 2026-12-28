@@ -32,6 +32,15 @@ pub(crate) enum AdminOp {
         progress_file: PathBuf,
         cancel_file: PathBuf,
     },
+    /// Change a volume's label (Windows `SetVolumeLabelW`).
+    #[cfg(windows)]
+    SetVolumeLabel { root: PathBuf, label: String },
+    /// Toggle NTFS volume root compression (`FSCTL_SET_COMPRESSION`).
+    #[cfg(windows)]
+    SetDriveCompression { root: PathBuf, on: bool },
+    /// Toggle Windows Search content indexing on a volume root (`FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`).
+    #[cfg(windows)]
+    SetDriveIndexed { root: PathBuf, on: bool },
 }
 
 /// What the "Try as administrator" button of an error does.
@@ -136,6 +145,21 @@ fn execute(op: AdminOp) -> Result<(), String> {
             done.store(true, AtomicOrdering::Relaxed);
             let _ = watcher.join();
             res.map(|_| ())
+        }
+        #[cfg(windows)]
+        AdminOp::SetVolumeLabel { root, label } => {
+            set_volume_label(&root, &label)
+                .map_err(|e| format!("Could not change volume label: {e}"))
+        }
+        #[cfg(windows)]
+        AdminOp::SetDriveCompression { root, on } => {
+            set_drive_compression(&root, on)
+                .map_err(|e| format!("Could not change drive compression: {e}"))
+        }
+        #[cfg(windows)]
+        AdminOp::SetDriveIndexed { root, on } => {
+            set_drive_indexed(&root, on)
+                .map_err(|e| format!("Could not change indexing attribute: {e}"))
         }
     }
 }

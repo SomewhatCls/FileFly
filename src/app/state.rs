@@ -126,6 +126,7 @@ pub(crate) struct Window {
     /// started on a second time. Shared with the worker threads, which release them when they end.
     pub(crate) typeahead: TypeAhead,
     pub(crate) props: Option<Props>,
+    pub(crate) drive_props: Option<DriveProps>,
     pub(crate) text_scale: f32,
     pub(crate) applied_style: Option<(f32, Accent, bool, f32)>,
     /// Error text + what "Try as administrator" does for it (only offered while that error shows).
@@ -242,6 +243,7 @@ impl Window {
             session_ended: false,
             typeahead: TypeAhead::default(),
             props: None,
+            drive_props: None,
             text_scale: system_text_scale(),
             applied_style: None,
             admin_retry: None,

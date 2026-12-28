@@ -14,6 +14,8 @@ pub(crate) enum AppMsg {
     Stats(u64, FolderStats),
     /// The Properties window looked at its item on disk again (`id` is `Props::id`).
     PropsMeta { id: u64, meta: PropsMeta },
+    /// The Drive Properties window looked at its volume again (`id` is `DriveProps::id`).
+    DrivePropsMeta { id: u64, meta: DrivePropsMeta },
     /// Pre-flight volume probe finished for the Format dialog (`id` is `FormatDialog::id`).
     FormatProbed { id: u64, result: Result<VolumeProbe, String> },
     /// Progress or completion event from a running removable-drive format.

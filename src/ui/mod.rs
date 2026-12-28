@@ -3,6 +3,7 @@
 mod central;
 mod chrome;
 mod dialogs;
+mod drive_props;
 mod file_table;
 mod format_dialog;
 mod licenses;
@@ -20,6 +21,7 @@ mod widgets;
 pub mod picker;
 
 pub(crate) use chrome::*;
+pub(crate) use drive_props::*;
 pub(crate) use file_table::*;
 pub(crate) use format_dialog::*;
 pub(crate) use licenses::*;

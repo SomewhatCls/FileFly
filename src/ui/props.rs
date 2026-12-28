@@ -282,8 +282,55 @@ fn props_content(
 }
 
 impl Explorer {
-    /// Opens the Properties window for `path` and starts counting what a folder contains.
+    /// Returns the matching drive root `(mount_point, kind)` if `path` is a known drive/volume root.
+    fn drive_root_of(&self, path: &Path) -> Option<(PathBuf, DriveKind)> {
+        if let Some(d) = self.core.drives.iter().find(|d| {
+            same_path(&d.mount_point, path)
+                || d.letter_root.as_ref().is_some_and(|r| same_path(r, path))
+        }) {
+            return Some((d.mount_point.clone(), d.kind));
+        }
+        #[cfg(windows)]
+        {
+            let s = path.to_string_lossy();
+            let b = s.as_bytes();
+            let is_win_root = (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+                || (b.len() == 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && (b[2] == b'\\' || b[2] == b'/'));
+            if is_win_root {
+                return Some((path.to_path_buf(), DriveKind::System));
+            }
+        }
+        None
+    }
+
+    /// Opens the Properties window for `path` (or Drive Properties when `path` is a drive root)
+    /// and starts counting what a folder contains.
     pub(crate) fn open_properties(&mut self, path: PathBuf, anchor: Option<egui::Pos2>) {
+        if let Some((mount_point, kind)) = self.drive_root_of(&path) {
+            let id = self.core.props_gen.fetch_add(1, AO::SeqCst) + 1;
+            let meta = read_drive_props_meta(&mount_point, kind);
+            let label_edit = meta.label.clone();
+            self.win.props = None;
+            self.win.drive_props = Some(DriveProps {
+                mount_point,
+                kind,
+                meta,
+                label_edit,
+                label_dirty: false,
+                tab: DrivePropsTab::General,
+                id,
+                error: None,
+                info: None,
+                refreshed: Instant::now(),
+                refreshing: false,
+                anchor,
+            });
+            return;
+        }
+        self.win.drive_props = None;
         let id = self.core.props_gen.fetch_add(1, AO::SeqCst) + 1;
         let meta = read_props_meta(&path);
         let name = path
@@ -340,7 +387,68 @@ impl Explorer {
         }
     }
 
+    /// Live drive-metadata refresh arrived from the background thread.
+    pub(crate) fn drive_props_meta_arrived(&mut self, id: u64, meta: DrivePropsMeta) {
+        let Some(p) = self.win.drive_props.as_mut().filter(|p| p.id == id) else { return };
+        p.refreshing = false;
+        p.refreshed = Instant::now();
+        if !p.label_dirty {
+            p.label_edit = meta.label.clone();
+        }
+        p.meta = meta;
+    }
+
     pub(crate) fn ui_props(&mut self, ui: &mut Ui) {
+        // Drive Properties window (one per explorer window).
+        let drive_key = format!("drive-props-{}", self.win.serial);
+        if let Some(mut dp) = self.win.drive_props.take() {
+            let (m, pal) = (self.win.m, self.win.pal);
+            if !dp.refreshing && dp.refreshed.elapsed() >= REFRESH_EVERY {
+                dp.refreshing = true;
+                let (mp, kind, id, tx, ctx) = (
+                    dp.mount_point.clone(),
+                    dp.kind,
+                    dp.id,
+                    self.core.msg_tx.clone(),
+                    self.core.waker.clone(),
+                );
+                std::thread::spawn(move || {
+                    let _ = tx.send(AppMsg::DrivePropsMeta {
+                        id,
+                        meta: read_drive_props_meta(&mp, kind),
+                    });
+                    ctx.wake();
+                });
+            }
+            self.win.ui.request_repaint_after(REFRESH_EVERY / 3);
+
+            let caption = drive_props_title(&dp);
+            let spec = ToolWindow {
+                key: &drive_key,
+                caption: &caption,
+                width: m.accessibility_scale * 380.0,
+                max_height: m.accessibility_scale * 760.0,
+                transparency: self.win.backdrop_transparency.unwrap_or(TransparencyEffect::None),
+                custom_frame: self.core.settings.custom_frame,
+                hold_open: false,
+                anchor: dp.anchor,
+            };
+            let ctx = ui.ctx().clone();
+            let mut asked = DrivePropsUi::default();
+            let close_requested = tool_window(&ctx, &m, &pal, &spec, |ui| {
+                ui.add_space(m.pad * 0.5);
+                asked = drive_props_content(ui, &m, &pal, &mut dp);
+            });
+            self.apply_drive_props_ui(&mut dp, asked);
+            if close_requested {
+                forget_tool_window(&ctx, &drive_key);
+            } else {
+                self.win.drive_props = Some(dp);
+            }
+        } else {
+            forget_tool_window(ui.ctx(), &drive_key);
+        }
+
         // One Properties window per window: the key (viewport id) must differ between them.
         let key = format!("props-{}", self.win.serial);
         let Some(mut p) = self.win.props.take() else {

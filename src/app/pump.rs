@@ -315,6 +315,7 @@ impl Explorer {
                     }
                 }
                 AppMsg::PropsMeta { id, meta } => self.props_meta_arrived(id, meta),
+                AppMsg::DrivePropsMeta { id, meta } => self.drive_props_meta_arrived(id, meta),
                 AppMsg::FormatProbed { id, result } => self.format_probe_arrived(id, result),
                 AppMsg::FormatUpdate { id, update } => self.format_update_arrived(id, update),
                 AppMsg::RemovableEjected { tab, title, result } => {
