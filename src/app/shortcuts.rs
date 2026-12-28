@@ -21,9 +21,16 @@ impl Explorer {
         };
 
         let active = self.win.active;
-        let key_down = self.paste_key_down();
-        let paste_edge = key_down && !self.win.prev_paste_key.get();
-        self.win.prev_paste_key.set(key_down);
+        let can_poll_paste = !typing && !modal && !in_settings && !in_trash && ui.input(|i| i.focused);
+        let paste_edge = if can_poll_paste {
+            let key_down = self.paste_key_down();
+            let edge = key_down && !self.win.prev_paste_key.get();
+            self.win.prev_paste_key.set(key_down);
+            edge
+        } else {
+            self.win.prev_paste_key.set(false);
+            false
+        };
 
         //Keyboard Shortcuts
         let mut split = false;

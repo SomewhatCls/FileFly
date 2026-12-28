@@ -20,6 +20,8 @@ pub(crate) struct Core {
     /// True once the first drive list has arrived (Quick access availability is only judged after that).
     pub(crate) drives_ready: bool,
     pub(crate) quick: Vec<QuickItem>,
+    /// Cached set of pinned Quick access paths (shared cheaply with file-table context menus).
+    pub(crate) pinned_paths: Arc<HashSet<PathBuf>>,
     pub(crate) clipboard: Option<(Vec<PathBuf>, bool)>,
     pub(crate) peazip: Option<PathBuf>,
     /// Zip files that are being unpacked right now so they can be browsed.
@@ -89,7 +91,7 @@ pub(crate) struct Core {
 /// Progress of the resize that makes eframe refit its surface after a live frame change.
 pub(crate) enum Reshape {
     /// Waiting for the new client size to show up (`before` is the size when the change was made).
-    Wait { before: Option<egui::Vec2>, frames: u8 },
+    Wait { frames: u8 },
     /// The window was grown by one point: put it back to this size.
     Restore(egui::Vec2),
 }
@@ -198,6 +200,11 @@ pub(crate) struct Explorer {
     /// A setting that needs the windows to start over was changed (see `refresh_windows`); handled at the start of
     /// the next host frame.
     pub(crate) refresh_pending: bool,
+    /// Set by `Host::logic` when `ViewportId::ROOT` received a close request while minimized and other
+    /// windows remain open (so `host_frame` promotes the next window into `ROOT` on the wake pass).
+    pub(crate) root_close_pending: bool,
+    /// Set when a deferred window closes so a hidden `ROOT` runs one host frame to undeclare it.
+    pub(crate) host_sync_pending: bool,
     /// Cached `ViewportBuilder` while the deferred `file-ops` tool window is declared in `host_frame`.
     pub(crate) ops_builder: Option<egui::ViewportBuilder>,
     /// Cached `ViewportBuilder` while the deferred `format-drive` tool window is declared in `host_frame`.
@@ -295,7 +302,7 @@ impl Window {
     /// patches the decorations of the live one.
     pub(crate) fn refresh_shell(&mut self, settings: &Settings) {
         if self.use_custom_window_frame != settings.custom_frame {
-            self.reshape = Some(Reshape::Wait { before: None, frames: 0 });
+            self.reshape = Some(Reshape::Wait { frames: 0 });
         }
         self.builder = self.builder.clone().with_decorations(!settings.custom_frame);
         self.use_custom_window_frame = settings.custom_frame;
@@ -372,6 +379,7 @@ impl Explorer {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let quick = build_quick(&settings);
+        let pinned_paths = Arc::new(quick.iter().map(|q| q.path.clone()).collect());
 
         // Live drive polling: USB sticks / network shares appearing, vanishing or getting their label.
         let drive_ctl = {
@@ -392,6 +400,7 @@ impl Explorer {
             drive_ctl,
             drives_ready: false,
             quick,
+            pinned_paths,
             clipboard: None,
             peazip: find_peazip(),
             extracting: HashSet::new(),
@@ -435,6 +444,21 @@ impl Explorer {
             paste_reg: PasteRegistry::default(),
             trash_gen: trash_bin::change_gen(),
         };
+        #[cfg(not(windows))]
+        let mut first = Window::new(
+            1,
+            Tab::new(1, start),
+            &core.settings,
+            egui::Context::default(),
+            window_builder(&core.settings, pos, icon.clone(), true, 1),
+        );
+        #[cfg(not(windows))]
+        {
+            // On Linux/macOS, the first window IS `ViewportId::ROOT` (no hidden root window).
+            first.vid = egui::ViewportId::ROOT;
+            first.declared = true;
+        }
+        #[cfg(windows)]
         let first = Window::new(
             1,
             Tab::new(1, start),
@@ -456,6 +480,8 @@ impl Explorer {
             blur: None,
             gl: None,
             refresh_pending: false,
+            root_close_pending: false,
+            host_sync_pending: false,
             ops_builder: None,
             format_builder: None,
         };
@@ -485,6 +511,13 @@ impl Explorer {
         let ui = cc.egui_ctx.clone();
         egui_extras::install_image_loaders(&ui);
         install_fonts(&ui);
+        // Sets number dividers globally (once, instead of mutating styles every host frame).
+        ui.all_styles_mut(|style| {
+            style.number_formatter = egui::style::NumberFormatter::new(|val, _decimal_range| {
+                // This needs to be changed when different locales are supported.
+                (val as i64).to_formatted_string(&Locale::en)
+            });
+        });
         ui.set_theme(match self.core.settings.theme {
             ThemeChoice::System => egui::ThemePreference::System,
             ThemeChoice::Light => egui::ThemePreference::Light,
@@ -586,7 +619,20 @@ impl Explorer {
         }
     }
 
-    //paste key detection workaround
+    // Paste key detection workaround.
+    #[cfg(windows)]
+    pub(crate) fn paste_key_down(&self) -> bool {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetAsyncKeyState(vkey: i32) -> i16;
+        }
+        const VK_CONTROL: i32 = 0x11;
+        const VK_V: i32 = 0x56;
+        unsafe { GetAsyncKeyState(VK_CONTROL) < 0 && GetAsyncKeyState(VK_V) < 0 }
+    }
+
+    // Paste key detection workaround.
+    #[cfg(not(windows))]
     pub(crate) fn paste_key_down(&self) -> bool {
         use device_query::{DeviceQuery, Keycode};
         // Kept thread-local because on Linux/X11 `DeviceState` wraps `Rc<X11Connection>` (`!Send`),

@@ -9,12 +9,22 @@ pub(crate) struct TypeAhead {
     text: String,
     /// Lowercased character currently being cycled by repeated presses of the same key.
     cycling: Option<char>,
+    /// Selection index and manual kind filter after the previous step; a change means the user
+    /// manually clicked something else, so the next key starts a fresh query.
+    last_current: Option<usize>,
+    last_kind: Option<bool>,
     last_key: Instant,
 }
 
 impl Default for TypeAhead {
     fn default() -> Self {
-        Self { text: String::new(), cycling: None, last_key: Instant::now() }
+        Self {
+            text: String::new(),
+            cycling: None,
+            last_current: None,
+            last_kind: None,
+            last_key: Instant::now(),
+        }
     }
 }
 
@@ -29,6 +39,14 @@ impl TypeAhead {
         !self.text.is_empty() && self.last_key.elapsed() < TIMEOUT
     }
 
+    /// Clears the active type-ahead query and cycling state (e.g. on mouse click or rename start).
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.cycling = None;
+        self.last_current = None;
+        self.last_kind = None;
+    }
+
     /// Processes `typed` against a visible list of `len` items (with `starts(pos, prefix)` testing
     /// lowercased names). During repeated-key cycling the displayed `text` is kept to that single
     /// character instead of growing (`"aaa"`).
@@ -37,14 +55,17 @@ impl TypeAhead {
         typed: &str,
         len: usize,
         current: Option<usize>,
+        kind: Option<bool>,
         starts: impl Fn(usize, &str) -> bool,
     ) -> Step {
-        if !self.active() {
+        if !self.active() || current != self.last_current || kind != self.last_kind {
             self.text.clear();
             self.cycling = None;
         }
         self.last_key = Instant::now();
+        self.last_kind = kind;
         if self.text.is_empty() && typed.trim().is_empty() {
+            self.last_current = current;
             return Step::Ignored; // a leading space is not part of a name
         }
 
@@ -53,7 +74,16 @@ impl TypeAhead {
         if let Some(ch) = self.cycling {
             let typed_lc = typed.to_lowercase();
             if !typed_lc.is_empty() && typed_lc.chars().all(|c| c == ch) {
-                return cycle_char(len, current, ch, &starts).map_or(Step::Miss, Step::Hit);
+                return match cycle_char(len, current, ch, &starts) {
+                    Some(pos) => {
+                        self.last_current = Some(pos);
+                        Step::Hit(pos)
+                    }
+                    None => {
+                        self.last_current = current;
+                        Step::Miss
+                    }
+                };
             }
             self.cycling = None;
         }
@@ -61,9 +91,11 @@ impl TypeAhead {
         self.text.push_str(typed);
         let needle = self.text.to_lowercase();
         if len == 0 {
+            self.last_current = current;
             return Step::Miss;
         }
         if let Some(pos) = (0..len).find(|&pos| starts(pos, &needle)) {
+            self.last_current = Some(pos);
             return Step::Hit(pos);
         }
         // The same key again and again steps through the names starting with that letter, from the
@@ -74,9 +106,11 @@ impl TypeAhead {
                     self.text.truncate(c.len_utf8());
                 }
                 self.cycling = Some(first);
+                self.last_current = Some(pos);
                 return Step::Hit(pos);
             }
         }
+        self.last_current = current;
         Step::Miss
     }
 }
@@ -130,9 +164,14 @@ impl Explorer {
         let ta = &mut self.win.typeahead;
         let tab = &mut self.win.tabs[ti];
         if let Some(tr) = tab.trash.as_mut() {
+            if tr.selected.is_empty() {
+                tr.typeahead_kind = None;
+            }
+            let kind = tr.typeahead_kind;
             let current = tr.anchor.filter(|&a| a < tr.view.len());
-            match ta.step(typed, tr.view.len(), current, |pos, s| {
-                tr.rows[tr.view[pos]].name_lc.starts_with(s)
+            match ta.step(typed, tr.view.len(), current, kind, |pos, s| {
+                let row = &tr.rows[tr.view[pos]];
+                kind.is_none_or(|is_dir| row.is_dir == is_dir) && row.name_lc.starts_with(s)
             }) {
                 Step::Hit(pos) => {
                     let ri = tr.view[pos];
@@ -147,14 +186,20 @@ impl Explorer {
             }
             return;
         }
+        if tab.selected.is_empty() {
+            tab.typeahead_kind = None;
+        }
+        let kind = tab.typeahead_kind;
         let src = tab.source();
         let current = tab
             .anchor
             .as_ref()
             .and_then(|a| tab.index_of(a))
             .and_then(|i| tab.view.iter().position(|&v| v == i));
-        match ta.step(typed, tab.view.len(), current, |pos, s| {
-            src[tab.view[pos]].name.to_lowercase().starts_with(s)
+        match ta.step(typed, tab.view.len(), current, kind, |pos, s| {
+            let e = &src[tab.view[pos]];
+            kind.is_none_or(|is_dir| e.is_dir == is_dir)
+                && e.name.to_lowercase().starts_with(s)
         }) {
             Step::Hit(pos) => {
                 let path = src[tab.view[pos]].path.clone();
@@ -193,7 +238,7 @@ mod tests {
     use super::*;
 
     fn drive(ta: &mut TypeAhead, names: &[&str], current: &mut Option<usize>, typed: &str) -> Option<usize> {
-        match ta.step(typed, names.len(), *current, |pos, s| names[pos].starts_with(s)) {
+        match ta.step(typed, names.len(), *current, None, |pos, s| names[pos].starts_with(s)) {
             Step::Hit(pos) => {
                 *current = Some(pos);
                 Some(pos)
@@ -261,5 +306,53 @@ mod tests {
         let mut empty_cur = None;
         assert_eq!(drive(&mut empty_ta, &[], &mut empty_cur, "a"), None);
         assert_eq!(drive(&mut empty_ta, &[], &mut empty_cur, "a"), None);
+    }
+
+    #[test]
+    fn manual_kind_scopes_jumps_and_switches_reset_query() {
+        // (name, is_dir)
+        let items = [
+            ("alpha", true),
+            ("beta", true),
+            ("apricot.txt", false),
+            ("banana.txt", false),
+        ];
+        let step_items = |ta: &mut TypeAhead,
+                          cur: &mut Option<usize>,
+                          kind: Option<bool>,
+                          typed: &str| {
+            match ta.step(typed, items.len(), *cur, kind, |pos, s| {
+                kind.is_none_or(|d| items[pos].1 == d) && items[pos].0.starts_with(s)
+            }) {
+                Step::Hit(pos) => {
+                    *cur = Some(pos);
+                    Some(pos)
+                }
+                Step::Miss | Step::Ignored => None,
+            }
+        };
+
+        // No manual selection: typeahead jumps to folder "alpha", and remains unrestricted.
+        let mut ta = TypeAhead::default();
+        let mut cur = None;
+        assert_eq!(step_items(&mut ta, &mut cur, None, "a"), Some(0));
+        assert_eq!(step_items(&mut ta, &mut cur, None, "p"), Some(2)); // file "apricot.txt"
+
+        // Manual left-click on a folder -> only jumps to folders.
+        cur = Some(0);
+        assert_eq!(step_items(&mut ta, &mut cur, Some(true), "b"), Some(1)); // folder "beta"
+        assert_eq!(ta.text, "b"); // fresh query after manual click
+        assert_eq!(step_items(&mut ta, &mut cur, Some(true), "a"), None); // no folder "ba*"
+
+        // Manual left-click on a file -> resets query and only jumps to files.
+        cur = Some(2);
+        assert_eq!(step_items(&mut ta, &mut cur, Some(false), "b"), Some(3)); // file "banana.txt"
+        assert_eq!(ta.text, "b");
+        assert_eq!(step_items(&mut ta, &mut cur, Some(false), "a"), Some(3)); // "ba" -> "banana.txt"
+
+        // Clearing type-ahead (e.g. on mouse click or rename start) ends the active query.
+        ta.clear();
+        assert!(!ta.active());
+        assert_eq!(ta.text, "");
     }
 }

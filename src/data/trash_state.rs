@@ -17,6 +17,9 @@ pub(crate) struct TrashState {
     pub(crate) view: Vec<usize>,
     pub(crate) selected: HashSet<usize>,
     pub(crate) anchor: Option<usize>,
+    /// Manual (left-click) item kind (`Some(true)` = folder, `Some(false)` = file) used to scope
+    /// type-ahead jumps; `None` when nothing was manually clicked (including type-ahead selections).
+    pub(crate) typeahead_kind: Option<bool>,
     pub(crate) loading: bool,
     pub(crate) seq: u64,
     pub(crate) error: Option<String>,
@@ -35,6 +38,7 @@ impl TrashState {
             view: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
+            typeahead_kind: None,
             loading: true,
             seq: 0,
             error: None,
@@ -103,6 +107,9 @@ pub(crate) fn trash_move(tr: &mut TrashState, delta: i32) {
     tr.selected.clear();
     tr.selected.insert(tr.view[next]);
     tr.anchor = Some(next);
+    if tr.typeahead_kind.is_some_and(|k| k != tr.rows[tr.view[next]].is_dir) {
+        tr.typeahead_kind = None;
+    }
     tr.scroll_to = Some(next);
 }
 
@@ -114,6 +121,9 @@ pub(crate) fn trash_edge(tr: &mut TrashState, last: bool) {
     tr.selected.clear();
     tr.selected.insert(tr.view[i]);
     tr.anchor = Some(i);
+    if tr.typeahead_kind.is_some_and(|k| k != tr.rows[tr.view[i]].is_dir) {
+        tr.typeahead_kind = None;
+    }
     tr.scroll_to = Some(i);
 }
 

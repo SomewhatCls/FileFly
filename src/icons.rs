@@ -988,11 +988,6 @@ pub fn icons_drop_window(serial: u64) {
     });
 }
 
-/// Turns finished icons into textures without pruning any window's queued jobs (called by the host frame).
-pub fn icons_pump(ctx: &egui::Context) {
-    ICON_CACHE.with(|c| c.borrow_mut().get_or_insert_with(|| IconCache::new(ctx)).pump());
-}
-
 /// Draws the platform icon of `path` (cached under `key`); until it is ready, or if the platform has
 /// none, the built-in SVG called `fallback` is drawn instead.
 #[allow(clippy::too_many_arguments)]

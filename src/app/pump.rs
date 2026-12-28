@@ -10,13 +10,20 @@ impl Explorer {
     pub(crate) fn pump_search(&mut self) {
         let (show_hidden, fmt) = (self.core.settings.show_hidden, self.core.settings.date_format);
         for t in &mut self.win.tabs {
-            let q = if t.special() {
-                String::new()
+            let trimmed = if t.special() { "" } else { t.search.trim() };
+            let query_changed = if trimmed.is_empty() {
+                !t.search_query.is_empty()
+            } else if trimmed.is_ascii() && t.search_query.is_ascii() {
+                !trimmed.eq_ignore_ascii_case(&t.search_query)
             } else {
-                t.search.trim().to_lowercase()
+                trimmed.to_lowercase() != t.search_query
             };
-            if q != t.search_query || t.chosen_search_scope !=  t.current_search_scope{
-                t.search_query = q;
+            if query_changed || t.chosen_search_scope != t.current_search_scope {
+                t.search_query = if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    trimmed.to_lowercase()
+                };
                 t.current_search_scope = t.chosen_search_scope;
                 on_search_changed(t, show_hidden, fmt, &self.core.waker);
             }
@@ -49,6 +56,7 @@ impl Explorer {
                                     .collect();
                                 t.entries = entries;
                                 t.view_dirty = true;
+                                let mut started_rename = None;
                                 if let Some(p) = t.pending_rename.take() {
                                     if let Some(&i) = t.lookup.get(&p) {
                                         t.rename = Some(RenameState {
@@ -56,9 +64,15 @@ impl Explorer {
                                             is_dir: t.entries[i].is_dir,
                                             path: p.clone(),
                                             focus_pending: true,
+                                            click_started: None,
                                         });
-                                        t.select_only(p);
+                                        t.rename_click_at = None;
+                                        t.select_only(p.clone());
+                                        started_rename = Some(p);
                                     }
+                                }
+                                if t.rename.is_none() && t.pending_rename.is_none() {
+                                    t.pinned_new = None;
                                 }
                                 if !t.searching() {
                                     let lookup = &t.lookup;
@@ -71,6 +85,15 @@ impl Explorer {
                                 // list changes. Rebuild now, before anything else touches them
                                 // (deleting a file used to leave an out-of-range index behind).
                                 rebuild_view(t);
+                                if let Some(p) = started_rename {
+                                    if let Some(pos) =
+                                        t.view.iter().position(|&i| same_path(&t.entries[i].path, &p))
+                                    {
+                                        t.scroll_to = Some(pos);
+                                        t.scroll_center = false;
+                                    }
+                                    self.win.typeahead.clear();
+                                }
                                 if let Some(p) = t.pending_scroll.take() {
                                     if let Some(pos) =
                                         t.view.iter().position(|&i| same_path(&t.entries[i].path, &p))
@@ -256,6 +279,8 @@ impl Explorer {
                     }
                     if let Some(t) = self.win.tabs.iter_mut().find(|t| t.id == tab) {
                         if rename {
+                            let spawn_at = t.new_item_spawn_index();
+                            t.pinned_new = created.first().map(|p| (p.clone(), spawn_at));
                             t.pending_rename = created.first().cloned();
                         } else if !created.is_empty() {
                             t.selected = created.iter().cloned().collect();

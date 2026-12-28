@@ -7,6 +7,9 @@ pub(crate) struct RenameState {
     pub(crate) text: String,
     pub(crate) focus_pending: bool,
     pub(crate) is_dir: bool,
+    /// Set when rename was opened immediately by clicking an already-selected row's Name cell,
+    /// so a second click within the double-click window still cancels rename and opens the item.
+    pub(crate) click_started: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +108,11 @@ pub(crate) struct Tab {
     pub(crate) selected: HashSet<PathBuf>,
     /// Last clicked row; start of shift-ranges and origin of keyboard navigation.
     pub(crate) anchor: Option<PathBuf>,
+    /// Manual (left-click) item kind (`Some(true)` = folder, `Some(false)` = file) used to scope
+    /// type-ahead jumps; `None` when nothing was manually clicked (including type-ahead selections).
+    pub(crate) typeahead_kind: Option<bool>,
+    /// Set by table click handlers to immediately clear any active type-ahead query/badge.
+    pub(crate) typeahead_reset: bool,
     pub(crate) notice: Option<Notice>,
     pub(crate) git_error: Option<String>,
     pub(crate) loading: bool,
@@ -124,7 +132,16 @@ pub(crate) struct Tab {
     /// Centre the row of `scroll_to` in the view instead of only bringing it into sight.
     pub(crate) scroll_center: bool,
     pub(crate) rename: Option<RenameState>,
+    /// Timestamp carried from a click-triggered `Action::Rename` into `RenameState::click_started`.
+    pub(crate) rename_click_at: Option<Instant>,
     pub(crate) pending_rename: Option<PathBuf>,
+    /// Visible row range `(first_visible, last_visible_excl)` from the last rendered frame,
+    /// used to spawn newly created items inside the user's current viewport.
+    pub(crate) visible_rows: (usize, usize),
+    /// Newly created item temporarily pinned at a display index in `view` until its initial
+    /// inline rename finishes or is cancelled, so it stays in the user's viewport instead of
+    /// jumping to where "New folder" / "New File" sorts alphabetically.
+    pub(crate) pinned_new: Option<(PathBuf, usize)>,
     /// Path to select and scroll into view once the next directory listing arrives.
     pub(crate) pending_scroll: Option<PathBuf>,
     pub(crate) trash: Option<TrashState>,
@@ -174,6 +191,8 @@ impl Tab {
             search: String::new(),
             selected: HashSet::new(),
             anchor: None,
+            typeahead_kind: None,
+            typeahead_reset: false,
             notice: None,
             git_error: None,
             loading: false,
@@ -187,7 +206,10 @@ impl Tab {
             scroll_to: None,
             scroll_center: false,
             rename: None,
+            rename_click_at: None,
             pending_rename: None,
+            visible_rows: (0, 0),
+            pinned_new: None,
             pending_scroll: None,
             trash: None,
             page: None,
@@ -235,6 +257,21 @@ impl Tab {
     pub(crate) fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
+        self.typeahead_kind = None;
+        self.rename_click_at = None;
+    }
+
+    /// Display index where a newly created item should spawn so it appears in the user's current
+    /// viewport: at the bottom of the list when the bottom is visible, otherwise at the bottom
+    /// visible slot of the viewport.
+    pub(crate) fn new_item_spawn_index(&self) -> usize {
+        let len = self.view.len();
+        let (first, last) = self.visible_rows;
+        if len == 0 || last >= len {
+            len
+        } else {
+            last.saturating_sub(1).max(first).min(len)
+        }
     }
 
     /// Selected items that are currently visible, in on-screen order.

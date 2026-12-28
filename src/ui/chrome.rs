@@ -340,17 +340,26 @@ pub(crate) fn nw_band_panel(
 
 /// Minimize / maximize-restore / close, drawn with the painter so they stay crisp at any scale.
 pub(crate) fn caption_buttons(ui: &mut Ui, m: &Metrics, pal: &Palette, maximized: bool, show_max: bool) {
-    if get_desktop().is_empty(){
+    let desktop = get_desktop();
+    if desktop.is_empty() {
         caption_buttons_windows(ui, m, pal, maximized, show_max);
-    }else if get_desktop().contains("KDE"){
+    } else if desktop.contains("KDE") {
         caption_buttons_kde(ui, m, pal, maximized, show_max);
-    }else{
+    } else {
         caption_buttons_gnome(ui, m, pal, maximized, show_max);
     }
 }
 
-pub fn get_desktop() -> String {
-    std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+pub fn get_desktop() -> &'static str {
+    #[cfg(windows)]
+    {
+        ""
+    }
+    #[cfg(not(windows))]
+    {
+        static DESKTOP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DESKTOP.get_or_init(|| std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
+    }
 }
 
 /// Outer window corner radius (in points) for a desktop environment when using client-side
@@ -371,7 +380,7 @@ pub(crate) fn window_corner_radius(ctx: &egui::Context, custom_frame: bool) -> u
     if !custom_frame || !can_resize(ctx) {
         return 0;
     }
-    desktop_corner_radius(&get_desktop())
+    desktop_corner_radius(get_desktop())
 }
 
 /// Draws KDE-style caption buttons (minimize, maximize, close, restore).

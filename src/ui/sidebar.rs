@@ -511,10 +511,7 @@ impl Explorer {
         let (quick, drives) = (&self.core.quick, &self.core.drives);
         // Folder context menus (file list) need to know what is pinned.
         ui.data_mut(|d| {
-            d.insert_temp(
-                win_id("pinned_paths"),
-                Arc::new(quick.iter().map(|q| q.path.clone()).collect::<HashSet<PathBuf>>()),
-            )
+            d.insert_temp(win_id("pinned_paths"), Arc::clone(&self.core.pinned_paths))
         });
         let can_pin = !special_active && !quick.iter().any(|q| same_path(&q.path, &cur));
         let dragging = item_drag_paths(ui);

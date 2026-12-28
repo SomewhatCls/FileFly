@@ -1,18 +1,19 @@
 //! Several windows over one core: swapping a window into `Explorer::win`, creating and closing windows,
 //! and the host frame that shows them all.
 //!
-//! The root OS window is hidden and only hosts egui: every real window is a deferred viewport of it, so
-//! closing any one of them (the first included) never ends the app, and a window is painted only when it has
-//! an event or asked for a repaint itself (an immediate viewport would run, and paint, with every host frame).
-//! The last window to close runs the quit sequence (`Explorer::shutdown`).
+//! `windows[0]` IS the root OS window (`ViewportId::ROOT`), and every additional window (`windows[1..]`)
+//! is a deferred viewport of it (`show_viewport_deferred`), so there is never a hidden root window (which
+//! shows up as a ghost frame on Linux/Wayland) and never two roots. If `windows[0]` is closed while other
+//! windows remain open, `close_window` cancels the OS close on `ROOT` and promotes `windows[1]` into `ROOT`
+//! in memory (keeping `Core` and all running file operations untouched). Closing the last window runs the
+//! clean quit sequence (`Explorer::quit`).
 //!
 //! Which repaint request reaches whom (`Context::request_repaint` called while a window is being drawn only
 //! repaints that window):
 //!  * what changes the list of windows, queued cross-window work, incoming peer handovers (`host_waker`), and
-//!    settings that rebuild windows need a host frame: `wake_host`;
+//!    settings that rebuild windows need a host frame on `ROOT`: `wake_host`;
 //!  * background threads whose results only show in open windows wake every window directly (`wake_windows`),
-//!    and each window pass applies what they reported (`pump_core`), so nothing waits for the hidden root's
-//!    host frame;
+//!    and each window pass applies what they reported (`pump_core`);
 //!  * a window that changes what other windows show asks for them itself (`repaint_other_windows`).
 
 use crate::prelude::*;
@@ -104,7 +105,7 @@ pub(crate) fn window_builder(
         .with_min_inner_size([520.0, 340.0])
         .with_resizable(true)
         .with_decorations(!saved.custom_frame)
-        .with_transparent(true) // required for the Mica backdrop
+        .with_transparent(TransparencyEffect::use_transparent_viewport()) // required for Mica/Acrylic and Linux rounded corners
         .with_icon(icon);
     if let Some(p) = pos {
         viewport = viewport.with_position(p);
@@ -209,8 +210,11 @@ impl Explorer {
     }
 
     /// Removes window `serial`. Operations are not touched: they belong to the core. Runs the quit
-    /// sequence when it was the last window.
+    /// sequence when it was the last window. When `windows[0]` (`ViewportId::ROOT`) is closed while
+    /// other windows remain open, `windows[1]` is promoted into `ROOT` so there is never a hidden root
+    /// window and never two roots.
     pub(crate) fn close_window(&mut self, serial: u64) {
+        debug_assert!(self.cur.is_none(), "close_window must be called outside with_window");
         let Some(i) = self.window_index(serial) else { return };
         if self.windows.len() == 1 {
             self.quit();
@@ -225,6 +229,63 @@ impl Explorer {
             }
         }
         icons_drop_window(serial);
+
+        #[cfg(not(windows))]
+        if i == 0 {
+            // Linux/macOS: promote the next window into `ViewportId::ROOT`, reusing `ROOT`'s OS
+            // window handle and GL context while hiding the promoted window's old deferred window.
+            let promoted = &mut self.windows[0];
+            let old_vid = promoted.vid;
+            let old_native = promoted.native.take();
+            if let Some(n) = &old_native {
+                hide_window(n);
+            }
+            let info = self
+                .ctx
+                .input(|inp| inp.raw.viewports.get(&old_vid).cloned())
+                .unwrap_or_else(|| self.ctx.input_for(old_vid, |inp| inp.viewport().clone()));
+            promoted.vid = egui::ViewportId::ROOT;
+            promoted.declared = true;
+            promoted.native = removed.native;
+            promoted.backdrop_transparency = removed.backdrop_transparency;
+            promoted.backdrop_start = removed.backdrop_start;
+            promoted.backdrop_retries = removed.backdrop_retries;
+            promoted.last_title.clear();
+            promoted.own_info = None;
+
+            let mini = info.minimized.unwrap_or(false);
+            let maxi = info.maximized.unwrap_or(false);
+            self.ctx
+                .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(mini));
+            self.ctx
+                .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Maximized(maxi));
+            if !mini && !maxi {
+                if let Some(r) = info.inner_rect {
+                    self.ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportCommand::InnerSize(r.size()),
+                    );
+                }
+                if let Some(r) = info.outer_rect {
+                    self.ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportCommand::OuterPosition(r.min),
+                    );
+                }
+            }
+            if !mini {
+                self.ctx
+                    .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            }
+        } else if let Some(n) = &removed.native {
+            hide_window(n);
+        }
+        #[cfg(windows)]
+        if let Some(n) = &removed.native {
+            hide_window(n);
+        }
+
+        self.host_sync_pending = true;
         self.sync_window_ids();
         if self.focus == serial {
             self.focus = self.windows[0].serial;
@@ -398,37 +459,57 @@ impl Explorer {
         }
     }
 
-    /// Whether the hidden root host needs a full `ui` pass even when it and every window are hidden or
-    /// minimized: an incoming peer handover, queued cross-window work, a pending refresh, a window not yet
-    /// declared to eframe, or the deferred `file-ops` window needing to open or close.
-    pub(crate) fn needs_host_frame(&self) -> bool {
+    /// Whether viewport `vid` has a pending OS close request (`ViewportEvent::Close`) in the
+    /// root context's latest `RawInput::viewports` snapshot. eframe skips deferred callbacks for
+    /// minimized windows, so checking here catches taskbar closes without waiting for restore.
+    pub(crate) fn viewport_close_requested(ctx: &egui::Context, vid: egui::ViewportId) -> bool {
+        ctx.input(|i| i.raw.viewports.get(&vid).is_some_and(|v| v.close_requested()))
+    }
+
+    /// Whether `ViewportId::ROOT` needs a full `ui` pass even when it and every window are occluded or
+    /// minimized: an incoming peer handover, queued cross-window work, a pending refresh, a child window
+    /// not yet declared to eframe, a minimized window whose OS close was requested (e.g. from the taskbar),
+    /// or a deferred tool window needing to open or close.
+    pub(crate) fn needs_host_frame(&self, ctx: &egui::Context) -> bool {
+        #[cfg(windows)]
+        let deferred_start = 0;
+        #[cfg(not(windows))]
+        let deferred_start = 1;
         self.core.peers.has_inbox()
             || !self.pending.is_empty()
             || self.refresh_pending
-            || self.windows.iter().any(|w| !w.declared)
+            || self.root_close_pending
+            || self.host_sync_pending
+            || self.windows.iter().skip(deferred_start).any(|w| !w.declared)
+            || self.windows.iter().any(|w| Self::viewport_close_requested(ctx, w.vid))
             || self.ops_window_needs_sync()
+            || self.format_window_needs_sync()
     }
 
-    /// One host frame: shared bookkeeping, then every window is declared. Called by the host app
-    /// (`startup::Host`) with the root context and the shared handle the windows' passes lock.
-    /// It runs when a worker woke the host (or `wake_host` asked), not for the input of a window.
-    pub(crate) fn host_frame(&mut self, ctx: &egui::Context, shared: &Arc<std::sync::Mutex<Explorer>>) {
+    /// One host frame on `ViewportId::ROOT`: shared bookkeeping, drawing `windows[0]` directly on
+    /// Linux/macOS, and declaring deferred Explorer windows and tool windows.
+    pub(crate) fn host_frame(&mut self, ui: &mut Ui, shared: &Arc<std::sync::Mutex<Explorer>>) {
+        let ctx = ui.ctx().clone();
         self.ctx = ctx.clone();
+        self.host_sync_pending = false;
+
+        let had_pending = !self.pending.is_empty();
         self.run_pending();
         self.pump_core();
-        icons_pump(ctx);
-        sync_fonts(ctx);
-        // Sets number dividers globally.
-        ctx.all_styles_mut(|style| {
-            style.number_formatter = egui::style::NumberFormatter::new(|val, _decimal_range| {
-                // This needs to be changed when different locales are supported.
-                (val as i64).to_formatted_string(&Locale::en)
-            });
-        });
+        let fonts_changed = sync_fonts(&ctx);
 
-        if std::mem::take(&mut self.refresh_pending) {
+        let refreshed = std::mem::take(&mut self.refresh_pending);
+        if refreshed {
             for w in &mut self.windows {
                 w.refresh_shell(&self.core.settings);
+            }
+            #[cfg(not(windows))]
+            {
+                // `ROOT` is not updated via `show_viewport_deferred`'s builder, so patch its decorations directly.
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Decorations(!self.core.settings.custom_frame),
+                );
             }
             if let Some(builder) = self.ops_builder.take() {
                 self.ops_builder = Some(builder.with_decorations(!self.core.settings.custom_frame));
@@ -439,15 +520,58 @@ impl Explorer {
             self.apply_render_settings();
         }
 
-        // Decided before any window is drawn, so exactly one window hosts the shared dialogs this frame.
-        for w in &self.windows {
-            if ctx.input_for(w.vid, |i| i.focused) {
-                self.focus = w.serial;
+        #[cfg(not(windows))]
+        {
+            // Handle OS close requests for `ROOT` (`windows[0]`). When other windows remain open, cancel
+            // the OS close on `ROOT` and promote `windows[1]` into `ROOT` before drawing this frame.
+            let root_close = std::mem::take(&mut self.root_close_pending)
+                || Self::viewport_close_requested(&ctx, egui::ViewportId::ROOT);
+            if root_close {
+                if self.windows.len() > 1 {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
+                }
+                let root_serial = self.windows[0].serial;
+                self.close_window(root_serial);
             }
         }
+
+        #[cfg(windows)]
+        let deferred_start = 0;
+        #[cfg(not(windows))]
+        let deferred_start = 1;
+        // Minimized deferred viewports do not run their own UI callback in eframe, so a taskbar
+        // close request (`ViewportEvent::Close`) would otherwise wait until the window is restored.
+        let closing_children: Vec<u64> = self
+            .windows
+            .iter()
+            .skip(deferred_start)
+            .filter(|w| Self::viewport_close_requested(&ctx, w.vid))
+            .map(|w| w.serial)
+            .collect();
+        for serial in closing_children {
+            self.close_window(serial);
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Draw `windows[0]` (`ViewportId::ROOT`) directly in this pass.
+            let root_serial = self.windows[0].serial;
+            icons_begin_window(&ctx, root_serial);
+            if ui.input(|inp| inp.focused) && self.focus != root_serial {
+                self.focus = root_serial;
+                self.repaint_other_windows(&ctx, root_serial);
+            }
+            let _ = self.with_window(0, |ex| ex.window_frame(ui));
+        }
+
+        let had_new_pending = !self.pending.is_empty();
+        if had_new_pending {
+            self.run_pending();
+        }
+
         self.sync_window_ids();
-        // Declares the windows (a window that is no longer declared is closed). Each one paints itself.
-        for w in &mut self.windows {
+        // Declares all deferred Explorer windows (a window that is no longer declared is closed).
+        for w in self.windows.iter_mut().skip(deferred_start) {
             w.declared = true;
             let (serial, vid, builder) = (w.serial, w.vid, w.builder.clone());
             let shared = Arc::clone(shared);
@@ -456,10 +580,13 @@ impl Explorer {
                 ex.window_pass(serial, ui);
             });
         }
-        self.declare_ops_window(ctx, shared);
-        self.declare_format_window(ctx, shared);
-        // This frame ran because a worker, a message or a setting woke the host: any window may be affected.
-        self.repaint_all_windows(ctx);
+        self.declare_ops_window(&ctx, shared);
+        self.declare_format_window(&ctx, shared);
+
+        // Only wake secondary windows when something global changed (not on normal `ROOT` input/resize frames).
+        if refreshed || fonts_changed || had_pending || had_new_pending {
+            self.repaint_all_windows(&ctx);
+        }
     }
 
     /// One pass of window `serial`, run by egui when that window (and no other) has something to do.
@@ -496,6 +623,13 @@ impl Explorer {
         }
         if let Some(n) = find_window(&window_token(self.win.serial)) {
             set_taskbar_icon(&n);
+            if self.win.use_custom_window_frame {
+                if legacy_wgl_custom_frame() {
+                    strip_legacy_frame_styles(&n);
+                }
+            } else {
+                hide_native_caption_text_and_icon(&n);
+            }
             self.win.native = Some(n);
             self.win.last_title.clear(); // makes the title code set the real title
             #[cfg(all(windows, feature = "msstore-updater"))]
@@ -513,26 +647,40 @@ impl Explorer {
     /// surface: once the frame change has landed, grow the window by one point and put it back.
     fn settle_surface(&mut self, ctx: &egui::Context) {
         let Some(state) = self.win.reshape.take() else { return };
+        if let Some(n) = &self.win.native {
+            if self.win.use_custom_window_frame {
+                restore_native_caption_text_and_icon(n);
+                if legacy_wgl_custom_frame() {
+                    strip_legacy_frame_styles(n);
+                }
+            } else {
+                hide_native_caption_text_and_icon(n);
+            }
+        }
         let (size, maximized) = ctx.input(|i| {
             let v = i.viewport();
             (v.inner_rect.map(|r| r.size()), v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
         });
-        let Some(size) = size.filter(|_| !maximized) else { return }; // a maximized window keeps its client size
         self.win.reshape = match state {
-            Reshape::Wait { before: None, .. } => {
+            // `host_frame` applies the updated `builder.with_decorations(...)` before `window_pass`
+            // runs, so `inner_rect` has often already changed before `window_pass` sees it. Wait 2
+            // frames for `set_decorations` to settle, then force a surface/frame resync.
+            Reshape::Wait { frames } if frames < 2 => {
                 ctx.request_repaint();
-                Some(Reshape::Wait { before: Some(size), frames: 0 })
+                Some(Reshape::Wait { frames: frames + 1 })
             }
-            Reshape::Wait { before: Some(b), frames } => {
-                if size != b {
+            Reshape::Wait { .. } => {
+                if maximized {
+                    if let Some(n) = &self.win.native {
+                        nudge_frame(n);
+                    }
+                    None
+                } else if let Some(size) = size {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size + egui::vec2(1.0, 1.0)));
                     ctx.request_repaint();
                     Some(Reshape::Restore(size))
-                } else if frames < 30 {
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                    Some(Reshape::Wait { before: Some(b), frames: frames + 1 })
                 } else {
-                    None // the client area did not change: nothing to fix
+                    None
                 }
             }
             Reshape::Restore(original) => {
@@ -583,7 +731,7 @@ impl Explorer {
         } else {
             None
         };
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if self.win.vid != egui::ViewportId::ROOT && ctx.input(|i| i.viewport().close_requested()) {
             // This frame draws nothing, and eframe presents it before it applies any viewport command (so
             // `Visible(false)` would be one frame late): hide the OS window right now, or an empty backdrop shows.
             if let Some(n) = &self.win.native {
@@ -688,14 +836,23 @@ impl Explorer {
         if self.win.session_ended || self.core.settings.session_readonly || !self.owns_session() {
             return;
         }
-        let snap = self.session_snapshot();
+        const CHECK_INTERVAL: Duration = Duration::from_millis(250);
         let id = win_id("saved_session");
-        let (mut seen, mut at, mut saved) = ui
-            .data(|d| d.get_temp::<(Session, Instant, Session)>(id))
-            .unwrap_or_else(|| (snap.clone(), Instant::now(), snap.clone()));
+        let now = Instant::now();
+        let existing = ui.data(|d| d.get_temp::<(Session, Instant, Session, Instant)>(id));
+        if let Some((_, _, _, last_check)) = &existing {
+            let elapsed = now.duration_since(*last_check);
+            if elapsed < CHECK_INTERVAL {
+                ui.ctx().request_repaint_after(CHECK_INTERVAL - elapsed);
+                return;
+            }
+        }
+        let snap = self.session_snapshot();
+        let (mut seen, mut at, mut saved, _) = existing
+            .unwrap_or_else(|| (snap.clone(), now, snap.clone(), now));
         if snap != seen {
             seen = snap.clone();
-            at = Instant::now();
+            at = now;
         }
         self.core.settings.session = snap;
         if seen != saved {
@@ -707,7 +864,7 @@ impl Explorer {
             }
         }
         ui.data_mut(|d| {
-            d.insert_temp(id, (seen, at, saved));
+            d.insert_temp(id, (seen, at, saved, now));
         });
     }
 }
@@ -775,6 +932,68 @@ mod tests {
         DRAWING.with(|d| d.set(0));
         assert_ne!(a, b);
         assert_eq!(a, { DRAWING.with(|d| d.set(1)); let x = win_id("saved_session"); DRAWING.with(|d| d.set(0)); x });
+    }
+
+    #[test]
+    fn minimized_child_close_request_is_visible_from_root_logic_pass() {
+        let ctx = egui::Context::default();
+        let child = egui::ViewportId::from_hash_of(("window", 42u64));
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(
+            child,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut seen = false;
+        let _ = ctx.run_logic(&raw, |ctx| {
+            seen = Explorer::viewport_close_requested(ctx, child);
+        });
+        assert!(seen, "root logic pass must see ViewportEvent::Close on a minimized child viewport");
+    }
+
+    #[test]
+    fn closing_first_window_preserves_root_invariant() {
+        let mut ex = Explorer::new(Some(PathBuf::from(".")), None, Arc::new(egui::IconData::default()));
+        let first_serial = ex.windows[0].serial;
+        #[cfg(windows)]
+        {
+            assert_ne!(ex.windows[0].vid, egui::ViewportId::ROOT);
+            assert!(!ex.windows[0].declared);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(ex.windows[0].vid, egui::ViewportId::ROOT);
+            assert!(ex.windows[0].declared);
+        }
+
+        ex.open_window(PathBuf::from("."), None);
+        assert_eq!(ex.windows.len(), 2);
+        let second_serial = ex.windows[1].serial;
+        let second_vid = ex.windows[1].vid;
+        assert_ne!(second_vid, egui::ViewportId::ROOT);
+
+        ex.close_window(first_serial);
+        assert_eq!(ex.windows.len(), 1);
+        assert_eq!(ex.windows[0].serial, second_serial);
+        #[cfg(windows)]
+        {
+            // Windows: every visible window keeps its own deferred viewport (no HWND swap).
+            assert_eq!(ex.windows[0].vid, second_vid);
+            assert!(ex.host_sync_pending);
+        }
+        #[cfg(not(windows))]
+        {
+            // Linux/macOS: the surviving window is promoted into the single ROOT.
+            assert_eq!(ex.windows[0].vid, egui::ViewportId::ROOT);
+            assert!(ex.windows[0].declared);
+            let root_count = ex.windows.iter().filter(|w| w.vid == egui::ViewportId::ROOT).count();
+            assert_eq!(root_count, 1, "there must always be exactly one ROOT window");
+        }
+
+        ex.core.peers.shutdown();
     }
 }
 

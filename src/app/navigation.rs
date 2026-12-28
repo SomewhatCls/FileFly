@@ -183,6 +183,8 @@ impl Explorer {
         tab.search.clear();
         tab.clear_selection();
         tab.rename = None;
+        tab.rename_click_at = None;
+        tab.pinned_new = None;
         tab.pending_scroll = None;
         tab.editing_addr = false;
         tab.view_dirty = true;
@@ -214,6 +216,8 @@ impl Explorer {
         tab.search.clear();
         tab.clear_selection();
         tab.rename = None;
+        tab.rename_click_at = None;
+        tab.pinned_new = None;
         tab.pending_scroll = None;
         tab.editing_addr = false;
         tab.trash = None;
@@ -349,6 +353,7 @@ impl Explorer {
         let old: HashMap<PathBuf, bool> =
             self.core.quick.iter().map(|q| (q.path.clone(), q.is_dir)).collect();
         self.core.quick = build_quick(&self.core.settings);
+        self.core.pinned_paths = Arc::new(self.core.quick.iter().map(|q| q.path.clone()).collect());
         for q in &mut self.core.quick {
             if let Some(&d) = old.get(&q.path) {
                 q.set_dir(d);

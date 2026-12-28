@@ -47,10 +47,22 @@ pub(crate) fn paint_text(
     color: Color32,
     right: bool,
 ) -> bool {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(1.0));
-    let galley = ui.painter().layout_job(job);
-    let elided = galley.elided;
+    let max_w = rect.width().max(1.0);
+    // Lay out with `f32::INFINITY` + `Color32::PLACEHOLDER` first so egui's internal GalleyCache
+    // hits across every pixel of window resize and across hover/selection color changes. Only
+    // build a truncated layout when the text actually overflows `max_w`.
+    let natural = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let (galley, elided) = if natural.size().x <= max_w {
+        (natural, false)
+    } else {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+        let g = ui.painter().layout_job(job);
+        let e = g.elided;
+        (g, e)
+    };
     let x = if right { rect.right() - galley.size().x } else { rect.left() };
     let pos = pos2(x, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
@@ -59,7 +71,7 @@ pub(crate) fn paint_text(
 
 pub(crate) fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
     ui.painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE)
+        .layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::PLACEHOLDER)
         .size()
         .x
 }
@@ -833,7 +845,16 @@ pub(crate) fn size_spinner_diameter(m: &Metrics) -> f32 {
 
 /// The narrowest Size column that still shows the widest regular value ("999.9 MB") next to the spinner.
 pub(crate) fn size_col_min_width(ui: &Ui, m: &Metrics) -> f32 {
-    text_width(ui, "999.9 MB", m.font) + size_spinner_diameter(m) + m.pad * 0.5 + m.pad * 1.2
+    let key = (m.font.to_bits(), m.pad.to_bits(), ui.ctx().pixels_per_point().to_bits());
+    let id = Id::unique("size_col_min_w");
+    if let Some((cached_key, w)) = ui.data(|d| d.get_temp::<((u32, u32, u32), f32)>(id)) {
+        if cached_key == key {
+            return w;
+        }
+    }
+    let w = text_width(ui, "999.9 MB", m.font) + size_spinner_diameter(m) + m.pad * 0.5 + m.pad * 1.2;
+    ui.data_mut(|d| d.insert_temp(id, (key, w)));
+    w
 }
 
 /// Busy spinner for a right-aligned size cell. It is always drawn: directly left of the text when

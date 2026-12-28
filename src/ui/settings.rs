@@ -523,17 +523,19 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
                 });
             }
 
-            fl_divider(ui, m, pal);
-            fl_row(ui, m, pal, "Transparency effects", Some("Choose from available transparency effects"), |ui| {
-                egui::ComboBox::from_id_salt("transparency")
-                    .width(m.accessibility_scale * 150.0)
-                    .selected_text(sp.s.transparency_effect.label())
-                    .show_ui(ui, |ui| {
-                        for &t in TransparencyEffect::available() {
-                            ui.selectable_value(&mut sp.s.transparency_effect, t, t.label());
-                        }
-                    });
-            });
+            if TransparencyEffect::is_supported() {
+                fl_divider(ui, m, pal);
+                fl_row(ui, m, pal, "Transparency effects", Some("Choose from available transparency effects"), |ui| {
+                    egui::ComboBox::from_id_salt("transparency")
+                        .width(m.accessibility_scale * 150.0)
+                        .selected_text(sp.s.transparency_effect.label())
+                        .show_ui(ui, |ui| {
+                            for &t in TransparencyEffect::available() {
+                                ui.selectable_value(&mut sp.s.transparency_effect, t, t.label());
+                            }
+                        });
+                });
+            }
         }else {
             fl_divider(ui, m, pal);
             fl_row(ui, m, pal, "Accent color", None, |ui| {
@@ -555,7 +557,11 @@ pub(crate) fn settings_content(ui: &mut Ui, m: &Metrics, pal: &Palette, sp: &mut
             m,
             pal,
             "Custom window frame",
-            Some("Use the custom integrated window control title bar of the App."),
+            Some(if legacy_wgl_custom_frame() {
+                "Compatibility mode for your GPU disables Windows snapping and drop shadows."
+            } else {
+                "Use the custom integrated window control title bar of the App."
+            }),
             |ui| fl_switch(ui, m, pal, &mut sp.s.custom_frame),
         );
         fl_divider(ui, m, pal);

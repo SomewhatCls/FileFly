@@ -536,9 +536,14 @@ impl TableBody {
                     band_enabled,
                     band_start_area,
                 );
+                let first_vis =
+                    ((ui.clip_rect().top() - content_top) / row_h).ceil().max(0.0) as usize;
+                let last_vis =
+                    ((ui.clip_rect().bottom() - content_top) / row_h).floor().max(0.0) as usize;
                 let rows = TableRows {
                     range: range.clone(),
                     row_count,
+                    visible_rows: (first_vis.min(row_count), last_vis),
                     row_ctx: TableRowCtx {
                         avail,
                         row_h,
@@ -554,32 +559,49 @@ impl TableBody {
                     paint_band(ui, pal, u.rect);
                 }
 
-                // Keyboard navigation: bring the selected row into view even if it isn't rendered yet.
+                // Keyboard navigation / type-ahead: bring the selected row into view even if it isn't
+                // rendered yet. Centered jumps use a lazy window so rows already comfortably inside
+                // the viewport don't cause a scroll, while rows near the top/bottom edges or off-screen
+                // still scroll to center.
                 if let Some(vi) = scroll_to.take() {
+                    let center = std::mem::take(scroll_center);
                     let top = ui.max_rect().top() - range.start as f32 * row_h;
                     let target = Rect::from_min_size(
                         pos2(ui.max_rect().left(), top + vi as f32 * row_h),
                         vec2(avail, row_h),
                     );
-                    ui.scroll_to_rect(
-                        target,
-                        std::mem::take(scroll_center).then_some(Align::Center),
-                    );
+                    if !center || !inside_lazy_window(ui.clip_rect(), target, row_h) {
+                        ui.scroll_to_rect(target, center.then_some(Align::Center));
+                    }
                 }
             });
     }
+}
+
+/// Returns `true` when `target` sits comfortably inside the visible viewport `clip` (outside a
+/// top/bottom edge margin of up to 2 rows, capped at 25% of the viewport height), so a lazy-window
+/// jump can leave the scroll position untouched.
+fn inside_lazy_window(clip: Rect, target: Rect, row_h: f32) -> bool {
+    let view_h = clip.height();
+    let edge = (row_h * 2.0).min((view_h - row_h).max(0.0) * 0.25);
+    target.top() >= clip.top() + edge - 0.5 && target.bottom() <= clip.bottom() - edge + 0.5
 }
 
 /// Virtualized row range and active rubber-band state passed into [`TableBody::scroll_rows`].
 pub(crate) struct TableRows {
     range: std::ops::Range<usize>,
     row_count: usize,
+    visible_rows: (usize, usize),
     row_ctx: TableRowCtx,
     band: Option<BandUpdate>,
     band_base_id: Id,
 }
 
 impl TableRows {
+    /// Visible row range `(first_visible, last_visible_excl)` within the table's scroll viewport.
+    pub(crate) fn visible_rows(&self) -> (usize, usize) {
+        self.visible_rows
+    }
     /// Applies the active rubber-band drag to `selected`, snapshotting the pre-drag selection on
     /// the first frame of an additive drag. Returns `Some(u.end)` whenever a band update occurred
     /// so the caller can update its keyboard anchor.
@@ -782,5 +804,30 @@ mod tests {
             "grab position ({}) must be excluded from row ItemDrag (sb_x = {sb_x})",
             grab_pos.x
         );
+    }
+
+    #[test]
+    fn lazy_window_skips_interior_rows_and_scrolls_edges() {
+        let row_h = 28.0;
+        // 20-row viewport from y = 100 to y = 660; edge margin = 2 rows = 56 px.
+        let clip = Rect::from_min_size(pos2(0.0, 100.0), vec2(400.0, 20.0 * row_h));
+        let row = |idx: i32| {
+            Rect::from_min_size(pos2(0.0, 100.0 + idx as f32 * row_h), vec2(400.0, row_h))
+        };
+
+        // Comfortably inside the viewport (rows 2..=17) -> no scroll.
+        assert!(inside_lazy_window(clip, row(2), row_h));
+        assert!(inside_lazy_window(clip, row(10), row_h));
+        assert!(inside_lazy_window(clip, row(17), row_h));
+
+        // Right on the top/bottom edges (rows 0, 1, 18, 19) -> should scroll.
+        assert!(!inside_lazy_window(clip, row(0), row_h));
+        assert!(!inside_lazy_window(clip, row(1), row_h));
+        assert!(!inside_lazy_window(clip, row(18), row_h));
+        assert!(!inside_lazy_window(clip, row(19), row_h));
+
+        // Completely off-screen -> should scroll.
+        assert!(!inside_lazy_window(clip, row(-3), row_h));
+        assert!(!inside_lazy_window(clip, row(25), row_h));
     }
 }

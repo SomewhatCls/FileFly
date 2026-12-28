@@ -169,15 +169,28 @@ pub(crate) fn breadcrumb_bar(
     }
 
     let mut out = None;
-    let segs = crumbs(dir);
     let seg_pad = m.pad * 0.7;
     let chev = m.small_icon * 0.7;
     let sep_w = chev + m.accessibility_scale * 4.0;
     let more_w = m.ctl_h * 0.7;
-    let widths: Vec<f32> = segs
-        .iter()
-        .map(|(l, _)| text_width(ui, l, m.font) + seg_pad * 2.0)
-        .collect();
+    type CrumbCache = (PathBuf, u32, u32, u32, Vec<(String, PathBuf)>, Vec<f32>);
+    let cache_id = id.with("crumbs_cache");
+    let cache_key = (m.font.to_bits(), m.pad.to_bits(), ui.ctx().pixels_per_point().to_bits());
+    let cached: Arc<CrumbCache> = match ui.data(|d| d.get_temp::<Arc<CrumbCache>>(cache_id)) {
+        Some(c) if c.0 == dir && (c.1, c.2, c.3) == cache_key => c,
+        _ => {
+            let segs = crumbs(dir);
+            let widths: Vec<f32> = segs
+                .iter()
+                .map(|(l, _)| text_width(ui, l, m.font) + seg_pad * 2.0)
+                .collect();
+            let entry = Arc::new((dir.to_path_buf(), cache_key.0, cache_key.1, cache_key.2, segs, widths));
+            ui.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&entry)));
+            entry
+        }
+    };
+    let segs = &cached.4;
+    let widths = &cached.5;
 
     // Always show the current folder; add parents from the right while they fit.
     let mut used = 0.0;

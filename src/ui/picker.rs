@@ -418,7 +418,9 @@ impl FolderPicker {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let Ok(md) = fs::metadata(&path) else { return };
+        let spawn_at = self.list.new_item_spawn_index();
         self.list.entries.push(Entry::from_path(name.clone(), path.clone(), &md, self.fmt));
+        self.list.pinned_new = Some((path.clone(), spawn_at));
         self.reveal(path.clone());
         self.problem = None;
         // The table's own inline rename takes over, like "New folder" in the explorer.
@@ -427,6 +429,7 @@ impl FolderPicker {
             is_dir: true,
             path,
             focus_pending: true,
+            click_started: None,
         });
     }
 
@@ -441,6 +444,9 @@ impl FolderPicker {
     /// Ends typing a folder name; `keep` false leaves the name it was created with.
     fn finish_rename(&mut self, keep: bool) {
         if let Some(rs) = self.list.rename.take() {
+            if self.list.pinned_new.take().is_some() {
+                self.list.view_dirty = true;
+            }
             if keep {
                 self.rename_folder(rs.path, rs.text);
             }
@@ -495,6 +501,7 @@ impl FolderPicker {
             is_dir: true,
             path,
             focus_pending: true,
+            click_started: None,
         });
     }
 
@@ -731,9 +738,14 @@ impl Explorer {
         let win_title = format!("{title} – FileFly");
         let (win_w, win_h) = (m.accessibility_scale * 900.0, m.accessibility_scale * 600.0);
         if p.win_pos.is_none() {
-            p.win_pos = ctx
-                .input(|i| i.viewport().outer_rect)
-                .map(|r| r.center() - vec2(win_w, win_h) / 2.0);
+            let (outer, monitor) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().monitor_size));
+            p.win_pos = outer.map(|r| {
+                let centered = r.center() - vec2(win_w, win_h) / 2.0;
+                match monitor_work_area(&ctx, r.center(), monitor) {
+                    Some(work) => clamp_window_pos(centered, vec2(win_w, win_h), work),
+                    None => centered,
+                }
+            });
         }
         let mut builder = egui::ViewportBuilder::default()
             .with_title(win_title.clone())
@@ -742,7 +754,7 @@ impl Explorer {
             .with_resizable(true)
             .with_maximize_button(false)
             .with_decorations(!self.win.use_custom_window_frame)
-            .with_transparent(true);
+            .with_transparent(TransparencyEffect::use_transparent_viewport());
         if let Some(pos) = p.win_pos {
             builder = builder.with_position(pos);
         }
@@ -759,7 +771,7 @@ impl Explorer {
             let key = Id::unique(("folder-picker-backdrop", instance));
             // No effect is set while transparency is off (or the owner's OS window is not known yet).
             if let Some(effect) = transparency {
-                ensure_backdrop(ui.ctx(), key, &win_title, pal.dark, effect);
+                ensure_backdrop(ui.ctx(), key, &win_title, pal.dark, effect, self.win.use_custom_window_frame);
             }
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 input.cancel = true;
