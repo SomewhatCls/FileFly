@@ -105,6 +105,9 @@ pub(crate) struct Tab {
     pub(crate) selected: HashSet<PathBuf>,
     /// Last clicked row; start of shift-ranges and origin of keyboard navigation.
     pub(crate) anchor: Option<PathBuf>,
+    /// Manual (left-click) item kind (`Some(true)` = folder, `Some(false)` = file) used to scope
+    /// type-ahead jumps; `None` when nothing was manually clicked (including type-ahead selections).
+    pub(crate) typeahead_kind: Option<bool>,
     pub(crate) notice: Option<Notice>,
     pub(crate) git_error: Option<String>,
     pub(crate) loading: bool,
@@ -174,6 +177,7 @@ impl Tab {
             search: String::new(),
             selected: HashSet::new(),
             anchor: None,
+            typeahead_kind: None,
             notice: None,
             git_error: None,
             loading: false,
@@ -235,6 +239,7 @@ impl Tab {
     pub(crate) fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
+        self.typeahead_kind = None;
     }
 
     /// Selected items that are currently visible, in on-screen order.

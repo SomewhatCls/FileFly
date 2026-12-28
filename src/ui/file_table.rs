@@ -69,6 +69,7 @@ pub(crate) fn table_ui(
         view,
         selected,
         anchor,
+        typeahead_kind,
         rename,
         scroll_to,
         scroll_center,
@@ -243,6 +244,7 @@ pub(crate) fn table_ui(
     if body.clicked() {
         selected.clear();
         *anchor = None;
+        *typeahead_kind = None;
     }
     if let TableMode::Picker { can_make } = mode {
         // The folder picker only offers "New folder" on empty space.
@@ -327,10 +329,15 @@ pub(crate) fn table_ui(
         scroll_to,
         scroll_center,
         |ui, list| {
-            if let Some(Some(end)) =
+            if let Some(end) =
                 list.apply_band(ui, selected, |vi| entries[view[vi]].path.clone())
             {
-                *anchor = Some(entries[view[end]].path.clone());
+                if let Some(end) = end {
+                    *anchor = Some(entries[view[end]].path.clone());
+                }
+                if selected.is_empty() {
+                    *typeahead_kind = None;
+                }
             }
             list.for_each_row(ui, |ui, vi, row_ctx| {
                 let e = &entries[view[vi]];
@@ -511,6 +518,15 @@ pub(crate) fn table_ui(
                         selected.clear();
                         selected.insert(e.path.clone());
                         *anchor = Some(e.path.clone());
+                    }
+                    if resp.clicked() {
+                        *typeahead_kind = if selected.contains(&e.path) {
+                            Some(e.is_dir)
+                        } else {
+                            None
+                        };
+                    } else if resp.secondary_clicked() && !is_sel {
+                        *typeahead_kind = None;
                     }
                 }
                 if picker && resp.clicked() && !resp.double_clicked() && !renaming_here {

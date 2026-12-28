@@ -615,8 +615,12 @@ impl Explorer {
                     Some(c) => (c as i32 + delta).clamp(0, tab.view.len() as i32 - 1) as usize,
                     None => 0,
                 };
-                let path = tab.source()[tab.view[next]].path.clone();
+                let e = &tab.source()[tab.view[next]];
+                let (path, is_dir) = (e.path.clone(), e.is_dir);
                 tab.select_only(path);
+                if tab.typeahead_kind.is_some_and(|k| k != is_dir) {
+                    tab.typeahead_kind = None;
+                }
                 tab.scroll_to = Some(next);
             }
             Action::SelectEdge(last) => {
@@ -629,8 +633,12 @@ impl Explorer {
                     return;
                 }
                 let i = if last { tab.view.len() - 1 } else { 0 };
-                let path = tab.source()[tab.view[i]].path.clone();
+                let e = &tab.source()[tab.view[i]];
+                let (path, is_dir) = (e.path.clone(), e.is_dir);
                 tab.select_only(path);
+                if tab.typeahead_kind.is_some_and(|k| k != is_dir) {
+                    tab.typeahead_kind = None;
+                }
                 tab.scroll_to = Some(i);
             }
             Action::CheckForUpdate => self.check_for_update(false),

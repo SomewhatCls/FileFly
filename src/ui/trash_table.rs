@@ -22,6 +22,7 @@ pub(crate) fn trash_table_ui(
         view,
         selected,
         anchor,
+        typeahead_kind,
         scroll_to,
         scroll_center,
         sort_col,
@@ -81,6 +82,7 @@ pub(crate) fn trash_table_ui(
     if body.clicked() {
         selected.clear();
         *anchor = None;
+        *typeahead_kind = None;
     }
     // Emptying the bin would also take the items an operation is working on.
     let any_rows = !rows.is_empty() && busy.is_empty();
@@ -125,8 +127,13 @@ pub(crate) fn trash_table_ui(
         scroll_to,
         scroll_center,
         |ui, list| {
-            if let Some(Some(end)) = list.apply_band(ui, selected, |vi| view[vi]) {
-                *anchor = Some(end);
+            if let Some(end) = list.apply_band(ui, selected, |vi| view[vi]) {
+                if let Some(end) = end {
+                    *anchor = Some(end);
+                }
+                if selected.is_empty() {
+                    *typeahead_kind = None;
+                }
             }
             list.for_each_row(ui, |ui, vi, row_ctx| {
                 let ri = view[vi];
@@ -217,6 +224,15 @@ pub(crate) fn trash_table_ui(
                         selected.clear();
                         selected.insert(ri);
                         *anchor = Some(vi);
+                    }
+                    if resp.clicked() {
+                        *typeahead_kind = if selected.contains(&ri) {
+                            Some(row.is_dir)
+                        } else {
+                            None
+                        };
+                    } else if resp.secondary_clicked() && !is_sel {
+                        *typeahead_kind = None;
                     }
                 }
                 scroll_context_menu(&resp, |ui| {
