@@ -751,8 +751,8 @@ pub(crate) fn find_window(_title: &str) -> Option<NativeWindow> {
 }
 
 /// What was applied to a tool window: which OS window (egui may destroy and recreate it, for example when
-/// the window drawing it changes), and with which look.
-type AppliedBackdrop = (isize, bool, TransparencyEffect);
+/// the window drawing it changes), and with which look (`dark`, `effect`, `custom_frame`).
+type AppliedBackdrop = (isize, bool, TransparencyEffect, bool);
 
 /// Strips `WS_CAPTION | WS_THICKFRAME | WS_BORDER` (and `WS_EX_WINDOWEDGE`) from an undecorated
 /// Win32 window on legacy Intel WDDM <= 2.0 / WDDM 1.x WGL drivers. Those drivers compute the WGL
@@ -801,6 +801,141 @@ pub fn strip_legacy_frame_styles(window: &impl raw_window_handle::HasWindowHandl
 #[cfg(not(windows))]
 pub fn strip_legacy_frame_styles(_window: &impl raw_window_handle::HasWindowHandle) {}
 
+/// Returns a cached 1x1 fully transparent `HICON` for hiding `ICON_SMALL` in native Win32 title
+/// bars without adding `WS_EX_DLGMODALFRAME` (which adds a thick modal dialog border).
+#[cfg(windows)]
+fn blank_small_icon() -> isize {
+    static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    *ICON.get_or_init(|| {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateIcon(
+                hinstance: isize,
+                nwidth: i32,
+                nheight: i32,
+                cplanes: u8,
+                cbits_pixel: u8,
+                lpb_and_bits: *const u8,
+                lpb_xor_bits: *const u8,
+            ) -> isize;
+        }
+        let and_mask = [0xFFu8; 4];
+        let xor_mask = [0x00u8; 4];
+        // SAFETY: valid 1x1 monochrome AND/XOR masks (AND=1, XOR=0 -> fully transparent).
+        unsafe { CreateIcon(0, 1, 1, 1, 1, and_mask.as_ptr(), xor_mask.as_ptr()) }
+    })
+}
+
+/// Hides the redundant caption text and small icon in the native Win32 title bar when
+/// `custom_frame` is off, while keeping the real window title and big icon (`ICON_BIG`) in the
+/// taskbar / Alt+Tab and keeping the normal thin native frame, caption buttons, and Aero Snap.
+#[cfg(windows)]
+pub fn hide_native_caption_text_and_icon(window: &impl raw_window_handle::HasWindowHandle) {
+    use raw_window_handle::RawWindowHandle;
+    const WTA_NONCLIENT: u32 = 1;
+    const WTNCA_NODRAWCAPTION: u32 = 0x0000_0001;
+    const WTNCA_NODRAWICON: u32 = 0x0000_0002;
+    const MASK: u32 = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+
+    #[repr(C)]
+    struct WtaOptions {
+        flags: u32,
+        mask: u32,
+    }
+
+    #[link(name = "uxtheme")]
+    unsafe extern "system" {
+        fn SetWindowThemeAttribute(
+            hwnd: isize,
+            attr: u32,
+            pv_attribute: *const WtaOptions,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::Win32(w) = handle.as_raw() {
+            let hwnd = w.hwnd.get();
+            let opts = WtaOptions { flags: MASK, mask: MASK };
+            let blank = blank_small_icon();
+            // SAFETY: valid Win32 calls on a live `HWND` owned by this thread.
+            unsafe {
+                SetWindowThemeAttribute(
+                    hwnd,
+                    WTA_NONCLIENT,
+                    &opts,
+                    std::mem::size_of::<WtaOptions>() as u32,
+                );
+                if blank != 0 {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, blank);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_native_caption_text_and_icon(_window: &impl raw_window_handle::HasWindowHandle) {}
+
+/// Restores default Win32 non-client theme attributes when switching back to `custom_frame = true`.
+#[cfg(windows)]
+pub fn restore_native_caption_text_and_icon(window: &impl raw_window_handle::HasWindowHandle) {
+    use raw_window_handle::RawWindowHandle;
+    const WTA_NONCLIENT: u32 = 1;
+    const WTNCA_NODRAWCAPTION: u32 = 0x0000_0001;
+    const WTNCA_NODRAWICON: u32 = 0x0000_0002;
+    const MASK: u32 = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+
+    #[repr(C)]
+    struct WtaOptions {
+        flags: u32,
+        mask: u32,
+    }
+
+    #[link(name = "uxtheme")]
+    unsafe extern "system" {
+        fn SetWindowThemeAttribute(
+            hwnd: isize,
+            attr: u32,
+            pv_attribute: *const WtaOptions,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::Win32(w) = handle.as_raw() {
+            let hwnd = w.hwnd.get();
+            let opts = WtaOptions { flags: 0, mask: MASK };
+            // SAFETY: valid Win32 calls on a live `HWND` owned by this thread.
+            unsafe {
+                SetWindowThemeAttribute(
+                    hwnd,
+                    WTA_NONCLIENT,
+                    &opts,
+                    std::mem::size_of::<WtaOptions>() as u32,
+                );
+                // Clear the blank `ICON_SMALL` so taskbar hover previews use the real app icon again.
+                SendMessageW(hwnd, 0x0080, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_native_caption_text_and_icon(_window: &impl raw_window_handle::HasWindowHandle) {}
+
 /// Gives the window of this process titled `title` the same backdrop, rounded corners and shadow as the main
 /// window, unless exactly that OS window already has this look (`memo` is where the caller keeps that fact).
 /// Remembering the OS handle rather than a flag matters: a recreated window starts bare, and a flag set for
@@ -815,7 +950,7 @@ pub(crate) fn ensure_backdrop(
     custom_frame: bool,
 ) {
     let Some(w) = find_window(title) else { return };
-    let want: AppliedBackdrop = (w.id(), dark, effect);
+    let want: AppliedBackdrop = (w.id(), dark, effect, custom_frame);
     if ctx.data(|d| d.get_temp::<AppliedBackdrop>(memo)) == Some(want) {
         return;
     }
@@ -825,11 +960,14 @@ pub(crate) fn ensure_backdrop(
     }
     #[cfg(windows)]
     if custom_frame {
+        restore_native_caption_text_and_icon(&w);
         if crate::settings::legacy_wgl_custom_frame() {
             strip_legacy_frame_styles(&w);
         } else {
             style_frameless(&w);
         }
+    } else {
+        hide_native_caption_text_and_icon(&w);
     }
     let _ = custom_frame;
     ctx.data_mut(|d| d.insert_temp(memo, want));

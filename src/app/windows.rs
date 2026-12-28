@@ -623,8 +623,12 @@ impl Explorer {
         }
         if let Some(n) = find_window(&window_token(self.win.serial)) {
             set_taskbar_icon(&n);
-            if self.win.use_custom_window_frame && legacy_wgl_custom_frame() {
-                strip_legacy_frame_styles(&n);
+            if self.win.use_custom_window_frame {
+                if legacy_wgl_custom_frame() {
+                    strip_legacy_frame_styles(&n);
+                }
+            } else {
+                hide_native_caption_text_and_icon(&n);
             }
             self.win.native = Some(n);
             self.win.last_title.clear(); // makes the title code set the real title
@@ -643,31 +647,40 @@ impl Explorer {
     /// surface: once the frame change has landed, grow the window by one point and put it back.
     fn settle_surface(&mut self, ctx: &egui::Context) {
         let Some(state) = self.win.reshape.take() else { return };
-        if self.win.use_custom_window_frame && legacy_wgl_custom_frame() {
-            if let Some(n) = &self.win.native {
-                strip_legacy_frame_styles(n);
+        if let Some(n) = &self.win.native {
+            if self.win.use_custom_window_frame {
+                restore_native_caption_text_and_icon(n);
+                if legacy_wgl_custom_frame() {
+                    strip_legacy_frame_styles(n);
+                }
+            } else {
+                hide_native_caption_text_and_icon(n);
             }
         }
         let (size, maximized) = ctx.input(|i| {
             let v = i.viewport();
             (v.inner_rect.map(|r| r.size()), v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
         });
-        let Some(size) = size.filter(|_| !maximized) else { return }; // a maximized window keeps its client size
         self.win.reshape = match state {
-            Reshape::Wait { before: None, .. } => {
+            // `host_frame` applies the updated `builder.with_decorations(...)` before `window_pass`
+            // runs, so `inner_rect` has often already changed before `window_pass` sees it. Wait 2
+            // frames for `set_decorations` to settle, then force a surface/frame resync.
+            Reshape::Wait { frames } if frames < 2 => {
                 ctx.request_repaint();
-                Some(Reshape::Wait { before: Some(size), frames: 0 })
+                Some(Reshape::Wait { frames: frames + 1 })
             }
-            Reshape::Wait { before: Some(b), frames } => {
-                if size != b {
+            Reshape::Wait { .. } => {
+                if maximized {
+                    if let Some(n) = &self.win.native {
+                        nudge_frame(n);
+                    }
+                    None
+                } else if let Some(size) = size {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size + egui::vec2(1.0, 1.0)));
                     ctx.request_repaint();
                     Some(Reshape::Restore(size))
-                } else if frames < 30 {
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                    Some(Reshape::Wait { before: Some(b), frames: frames + 1 })
                 } else {
-                    None // the client area did not change: nothing to fix
+                    None
                 }
             }
             Reshape::Restore(original) => {

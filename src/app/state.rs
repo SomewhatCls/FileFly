@@ -91,7 +91,7 @@ pub(crate) struct Core {
 /// Progress of the resize that makes eframe refit its surface after a live frame change.
 pub(crate) enum Reshape {
     /// Waiting for the new client size to show up (`before` is the size when the change was made).
-    Wait { before: Option<egui::Vec2>, frames: u8 },
+    Wait { frames: u8 },
     /// The window was grown by one point: put it back to this size.
     Restore(egui::Vec2),
 }
@@ -302,7 +302,7 @@ impl Window {
     /// patches the decorations of the live one.
     pub(crate) fn refresh_shell(&mut self, settings: &Settings) {
         if self.use_custom_window_frame != settings.custom_frame {
-            self.reshape = Some(Reshape::Wait { before: None, frames: 0 });
+            self.reshape = Some(Reshape::Wait { frames: 0 });
         }
         self.builder = self.builder.clone().with_decorations(!settings.custom_frame);
         self.use_custom_window_frame = settings.custom_frame;
