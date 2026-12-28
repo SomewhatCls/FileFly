@@ -801,6 +801,51 @@ pub fn strip_legacy_frame_styles(window: &impl raw_window_handle::HasWindowHandl
 #[cfg(not(windows))]
 pub fn strip_legacy_frame_styles(_window: &impl raw_window_handle::HasWindowHandle) {}
 
+/// Hides the redundant caption text and small icon in the native Win32 title bar when
+/// `custom_frame` is off, while keeping the real window title and icon in the taskbar / Alt+Tab.
+#[cfg(windows)]
+pub fn hide_native_caption_text_and_icon(window: &impl raw_window_handle::HasWindowHandle) {
+    use raw_window_handle::RawWindowHandle;
+    const WTA_NONCLIENT: u32 = 1;
+    const WTNCA_NODRAWCAPTION: u32 = 0x0000_0001;
+    const WTNCA_NODRAWICON: u32 = 0x0000_0002;
+    const MASK: u32 = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+
+    #[repr(C)]
+    struct WtaOptions {
+        flags: u32,
+        mask: u32,
+    }
+
+    #[link(name = "uxtheme")]
+    unsafe extern "system" {
+        fn SetWindowThemeAttribute(
+            hwnd: isize,
+            attr: u32,
+            pv_attribute: *const WtaOptions,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::Win32(w) = handle.as_raw() {
+            let opts = WtaOptions { flags: MASK, mask: MASK };
+            // SAFETY: valid `WtaOptions` struct passed to `uxtheme!SetWindowThemeAttribute`.
+            unsafe {
+                SetWindowThemeAttribute(
+                    w.hwnd.get(),
+                    WTA_NONCLIENT,
+                    &opts,
+                    std::mem::size_of::<WtaOptions>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_native_caption_text_and_icon(_window: &impl raw_window_handle::HasWindowHandle) {}
+
 /// Gives the window of this process titled `title` the same backdrop, rounded corners and shadow as the main
 /// window, unless exactly that OS window already has this look (`memo` is where the caller keeps that fact).
 /// Remembering the OS handle rather than a flag matters: a recreated window starts bare, and a flag set for
@@ -830,6 +875,8 @@ pub(crate) fn ensure_backdrop(
         } else {
             style_frameless(&w);
         }
+    } else {
+        hide_native_caption_text_and_icon(&w);
     }
     let _ = custom_frame;
     ctx.data_mut(|d| d.insert_temp(memo, want));

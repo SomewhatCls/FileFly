@@ -623,8 +623,12 @@ impl Explorer {
         }
         if let Some(n) = find_window(&window_token(self.win.serial)) {
             set_taskbar_icon(&n);
-            if self.win.use_custom_window_frame && legacy_wgl_custom_frame() {
-                strip_legacy_frame_styles(&n);
+            if self.win.use_custom_window_frame {
+                if legacy_wgl_custom_frame() {
+                    strip_legacy_frame_styles(&n);
+                }
+            } else {
+                hide_native_caption_text_and_icon(&n);
             }
             self.win.native = Some(n);
             self.win.last_title.clear(); // makes the title code set the real title
@@ -643,9 +647,13 @@ impl Explorer {
     /// surface: once the frame change has landed, grow the window by one point and put it back.
     fn settle_surface(&mut self, ctx: &egui::Context) {
         let Some(state) = self.win.reshape.take() else { return };
-        if self.win.use_custom_window_frame && legacy_wgl_custom_frame() {
-            if let Some(n) = &self.win.native {
-                strip_legacy_frame_styles(n);
+        if let Some(n) = &self.win.native {
+            if self.win.use_custom_window_frame {
+                if legacy_wgl_custom_frame() {
+                    strip_legacy_frame_styles(n);
+                }
+            } else {
+                hide_native_caption_text_and_icon(n);
             }
         }
         let (size, maximized) = ctx.input(|i| {
