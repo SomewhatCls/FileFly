@@ -115,7 +115,7 @@ pub(crate) fn tool_window_builder(
         .with_resizable(false)
         .with_maximize_button(false)
         .with_decorations(!spec.custom_frame)
-        .with_transparent(true);
+        .with_transparent(TransparencyEffect::use_transparent_viewport());
     let position = ctx.data(|d| d.get_temp::<egui::Pos2>(position_id(spec.key))).or_else(|| {
         let at = initial_position(ctx, owner_vid, m, win_w, spec.anchor)?;
         ctx.data_mut(|d| d.insert_temp(position_id(spec.key), at));

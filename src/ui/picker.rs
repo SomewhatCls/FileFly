@@ -742,7 +742,7 @@ impl Explorer {
             .with_resizable(true)
             .with_maximize_button(false)
             .with_decorations(!self.win.use_custom_window_frame)
-            .with_transparent(true);
+            .with_transparent(TransparencyEffect::use_transparent_viewport());
         if let Some(pos) = p.win_pos {
             builder = builder.with_position(pos);
         }

@@ -105,7 +105,7 @@ pub(crate) fn window_builder(
         .with_min_inner_size([520.0, 340.0])
         .with_resizable(true)
         .with_decorations(!saved.custom_frame)
-        .with_transparent(true) // required for the Mica backdrop
+        .with_transparent(TransparencyEffect::use_transparent_viewport()) // required for Mica/Acrylic and Linux rounded corners
         .with_icon(icon);
     if let Some(p) = pos {
         viewport = viewport.with_position(p);

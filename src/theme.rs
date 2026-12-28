@@ -189,10 +189,15 @@ pub fn terminate_now() -> ! {
 /// Applies Mica Alt (Win 11 22H2+), falling back to Mica (Win 11 21H2), or Acrylic (Win 10 1803+). Returns false if unavailable.
 #[cfg(windows)]
 pub fn apply_backdrop(window: &impl raw_window_handle::HasWindowHandle, dark: bool, transparency_effect: TransparencyEffect) -> bool {
-    if transparency_effect == TransparencyEffect::Mica {
-        window_vibrancy::apply_tabbed(window, Some(dark)).is_ok() || window_vibrancy::apply_mica(window, Some(dark)).is_ok()
-    } else {
-        window_vibrancy::apply_acrylic(window, Some(window_vibrancy::Color::default())).is_ok()
+    match transparency_effect {
+        TransparencyEffect::Mica => {
+            window_vibrancy::apply_tabbed(window, Some(dark)).is_ok()
+                || window_vibrancy::apply_mica(window, Some(dark)).is_ok()
+        }
+        TransparencyEffect::Acrylic => {
+            window_vibrancy::apply_acrylic(window, Some(window_vibrancy::Color::default())).is_ok()
+        }
+        TransparencyEffect::None => false,
     }
 }
 
@@ -760,7 +765,10 @@ pub(crate) fn ensure_backdrop(ctx: &egui::Context, memo: egui::Id, title: &str, 
     if ctx.data(|d| d.get_temp::<AppliedBackdrop>(memo)) == Some(want) {
         return;
     }
-    apply_backdrop(&w, dark, effect);
+    clear_window_transparency_effects(&w);
+    if effect != TransparencyEffect::None {
+        apply_backdrop(&w, dark, effect);
+    }
     #[cfg(windows)]
     style_frameless(&w);
     ctx.data_mut(|d| d.insert_temp(memo, want));
