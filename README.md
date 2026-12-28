@@ -48,7 +48,7 @@ FileFly is a WiP. However, I do daily drive it for a number of features:
 In my Testing, FileFly searches through Windows directories about 1000x faster than Windows File Explorer. It also supports global (system wide) search
 
 ### Resources:
-In my Testing, FileFly uses between 3-5x less RAM than the Windows File Explorer in regular use. Thus, it usually stays below 100MB RAM usage, and often below 60MB too.
+FileFly is significantly more resource-efficient than Windows File Explorer, making proper use of machine hardware without causing slowdowns, and being more careful with RAM usage. Where Windows File Explorer often single threads, or significantly throttles itself, FileFly makes proper use of multi-threaded machines.
 
 ### Paning: 
 FileFly supports intelligent paning, with up to 4 directories being open at once. "Intelligent" here refers to the panes automatically being split along the shorter axis.
